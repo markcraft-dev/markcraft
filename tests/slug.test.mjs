@@ -78,3 +78,11 @@ test('15. no cross-call state leak; dedup is case-insensitive', () => {
   assert.deepEqual(assignHeadingSlugs(['x']), ['x'])
   assert.deepEqual(assignHeadingSlugs(['Hello', 'hello']), ['hello', 'hello-1'])
 })
+
+test('16. Rust/JS Unicode parity: NFD combining marks, Turkish İ, superscripts/circled numbers', () => {
+  // NFD combining accent survives just like NFC
+  assert.equal(slugifyHeadingText('cafe\u0301'), encodeURIComponent('cafe\u0301'))
+  // Superscript / circled digits (\p{No} included in \p{N})
+  assert.equal(slugifyHeadingText('E = mc²'), 'e--mc%C2%B2')
+  assert.equal(slugifyHeadingText('① 第一步'), '%E2%91%A0-%E7%AC%AC%E4%B8%80%E6%AD%A5')
+})

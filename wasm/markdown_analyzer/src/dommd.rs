@@ -86,6 +86,33 @@ impl DomNode {
         }
         None
     }
+
+    /// 仅在当前 `<li>` 自身内容范围内查找任务复选框（不越过嵌套 ul/ol/li/table），
+    /// 避免普通父列表项因为子节点包含任务列表而被误判成 `- [x]` 任务项。
+    fn find_own_task_checkbox(&self) -> Option<&DomNode> {
+        let mut stack: Vec<&DomNode> = Vec::new();
+        for child in self.children.iter().rev() {
+            if child.text.is_none() {
+                stack.push(child);
+            }
+        }
+        while let Some(node) = stack.pop() {
+            if matches!(node.tag.as_str(), "ul" | "ol" | "li" | "table") {
+                continue;
+            }
+            if node.tag == "input" && node.attr("type") == Some("checkbox") {
+                return Some(node);
+            }
+            if matches!(node.tag.as_str(), "p" | "label" | "span" | "div") {
+                for child in node.children.iter().rev() {
+                    if child.text.is_none() {
+                        stack.push(child);
+                    }
+                }
+            }
+        }
+        None
+    }
 }
 
 /// 入口：根元素的子节点逐一转换后整体 trim 并补一个换行（与 JS 版一致）。
@@ -124,13 +151,13 @@ fn mermaid_to_markdown(node: &DomNode) -> String {
     format!("\n{fence}mermaid\n{code}\n{fence}\n")
 }
 
-/// 文本节点最小转义：`*`/`_`/`#`/`[` 恒转义，`]` 在链接文本内转义，
-/// 防止正文里的这些字符被解析为强调、标题或链接结构（JS 端 `escapeText` 同款）。
+/// 文本节点转义：`\` / `` ` `` / `*` / `_` / `#` / `[` 恒转义，`]` 在链接文本内转义，
+/// 防止正文里的反斜杠或强调/反引号/标题/链接标记在往返保存时改变语义（JS 端 `escapeText` 同款）。
 fn escape_text(text: &str, inside_link: bool) -> String {
     let mut out = String::with_capacity(text.len());
     for ch in text.chars() {
         match ch {
-            '*' | '_' | '#' | '[' => {
+            '\\' | '`' | '*' | '_' | '#' | '[' => {
                 out.push('\\');
                 out.push(ch);
             }
@@ -144,9 +171,11 @@ fn escape_text(text: &str, inside_link: bool) -> String {
     out
 }
 
-/// 链接/图片地址里的括号会被当作地址终点之外的结构字符，转义为百分号编码。
+/// 链接/图片地址里的括号与空格会破坏 Markdown 地址语法，转义为百分号编码。
 fn escape_link_url(url: &str) -> String {
-    url.replace('(', "%28").replace(')', "%29")
+    url.replace('(', "%28")
+        .replace(')', "%29")
+        .replace(' ', "%20")
 }
 
 /// 序列化状态机的节点角色：决定子节点输出汇总后如何包装。
@@ -160,11 +189,22 @@ enum Kind {
     Blockquote,
     /// 成对包裹的行内格式：strong/em/del/sub/sup/mark。
     Wrap(&'static str, &'static str),
-    Link { href: String },
-    Alert { alert_type: &'static str },
+    Link {
+        href: String,
+    },
+    Alert {
+        alert_type: &'static str,
+    },
     /// ul/ol：按序拼接 li 条目，条目之间补换行。
-    List { ordered: bool, start: usize, next_idx: usize, emitted: bool },
-    ListItem { marker: String },
+    List {
+        ordered: bool,
+        start: i64,
+        next_idx: usize,
+        emitted: bool,
+    },
+    ListItem {
+        marker: String,
+    },
     /// table 帧本身不直接产出字符串，等 rows 收齐后统一构表。
     Table,
     TableSection,
@@ -212,25 +252,33 @@ enum Child<'a> {
 
 /// 类名判定的叶子输出（先于 alert 判定，与原递归版顺序一致）。
 fn leaf_class_markdown(node: &DomNode, parent: &DomNode) -> Option<String> {
-    // KaTeX 公式：读取 annotation 中的 TeX 源码
+    // KaTeX 公式：读取 annotation 中的 TeX 源码（空公式跳过，避免输出断裂的 $$）
     if node.has_class("katex") || node.has_class("katex-display") {
         let annotation = node.find_descendant(&|n| {
             n.tag == "annotation" && n.attr("encoding") == Some("application/x-tex")
         });
         if let Some(annotation) = annotation {
             let tex = annotation.full_text().trim().to_string();
-            let is_display = node.has_class("katex-display") || parent.has_class("katex-display");
-            return Some(if is_display {
-                format!("\n$$\n{tex}\n$$\n")
-            } else {
-                format!("${tex}$")
-            });
+            if !tex.is_empty() {
+                let is_display =
+                    node.has_class("katex-display") || parent.has_class("katex-display");
+                return Some(if is_display {
+                    format!("\n$$\n{tex}\n$$\n")
+                } else {
+                    format!("${tex}$")
+                });
+            }
         }
     }
 
     // Mermaid 图：优先取 data-mermaid-source 属性
     if node.has_class("mermaid") || node.attr("data-mermaid").is_some() {
         return Some(mermaid_to_markdown(node));
+    }
+
+    // [TOC] 目录容器：还原回 [TOC] 占位语法而非把渲染后的链接列表写回源码
+    if node.has_class("mdr-toc") {
+        return Some("\n[TOC]\n".to_string());
     }
 
     None
@@ -244,15 +292,12 @@ fn leaf_tag_markdown(node: &DomNode, parent: &DomNode) -> Option<String> {
     if tag == "pre" {
         // markdown-it 的 fence 渲染会把 mermaid 容器包进 <pre><code>，
         // 此时优先还原 Mermaid 源码而不是取渲染后的 SVG 文本
-        let mermaid_inside = node.find_descendant(&|n| {
-            n.has_class("mermaid") || n.attr("data-mermaid").is_some()
-        });
+        let mermaid_inside =
+            node.find_descendant(&|n| n.has_class("mermaid") || n.attr("data-mermaid").is_some());
         if let Some(mermaid_div) = mermaid_inside {
             return Some(mermaid_to_markdown(mermaid_div));
         }
-        let code_el = node
-            .find_descendant(&|n| n.tag == "code")
-            .unwrap_or(node);
+        let code_el = node.find_descendant(&|n| n.tag == "code").unwrap_or(node);
         let lang = code_el
             .classes
             .iter()
@@ -268,13 +313,17 @@ fn leaf_tag_markdown(node: &DomNode, parent: &DomNode) -> Option<String> {
     // 行内代码（父元素不是 pre）
     if tag == "code" && parent.tag != "pre" {
         let content = node.full_text();
+        if content.is_empty() {
+            return Some(String::new());
+        }
         let fence = fence(longest_backtick_run(&content) + 1, 1);
-        // 内容以反引号开头/结尾（或为空）时按 CommonMark 用空格与围栏分隔
-        let pad = if content.is_empty() || content.starts_with('`') || content.ends_with('`') {
-            " "
-        } else {
-            ""
-        };
+        // CommonMark §6.1：首尾为反引号，或首尾皆为空格且含非空字符时补空格防止剥离
+        let needs_pad = content.starts_with('`')
+            || content.ends_with('`')
+            || (content.starts_with(' ')
+                && content.ends_with(' ')
+                && content.chars().any(|c| c != ' '));
+        let pad = if needs_pad { " " } else { "" };
         return Some(format!("{fence}{pad}{content}{pad}{fence}"));
     }
 
@@ -304,6 +353,15 @@ fn normal_child<'a>(
 ) -> Child<'a> {
     if let Some(text) = &child.text {
         return Child::Text(escape_text(text, inside_link));
+    }
+
+    // 纵深防御：阅读器注入的辅助 UI（标题锚点/代码头/复制按钮）绝不写回 Markdown 源码
+    if child.has_class("mdr-heading-anchor")
+        || child.has_class("mdr-code-header")
+        || child.has_class("mdr-code-copy-btn")
+        || child.has_class("mdr-code-dots")
+    {
+        return Child::Skip;
     }
 
     if let Some(output) = leaf_class_markdown(child, parent) {
@@ -338,51 +396,107 @@ fn normal_child<'a>(
 
     // 标题：HTML 不存在 h7+，超范围级别收口到 h6（与 JS 回退一致），
     // 避免产出 `#######` 这类 GFM 不认的非法 ATX 标题
-    if tag.len() == 2
-        && tag.starts_with('h')
-        && tag.as_bytes()[1].is_ascii_digit()
-        && tag != "h0"
-    {
+    if tag.len() == 2 && tag.starts_with('h') && tag.as_bytes()[1].is_ascii_digit() && tag != "h0" {
         let level = (tag.as_bytes()[1] - b'0').min(6) as usize;
-        return Child::Frame(Frame::new(child, inside_table, inside_link, Kind::Heading(level)));
+        return Child::Frame(Frame::new(
+            child,
+            inside_table,
+            inside_link,
+            Kind::Heading(level),
+        ));
     }
 
     if tag == "p" {
-        return Child::Frame(Frame::new(child, inside_table, inside_link, Kind::Paragraph));
+        return Child::Frame(Frame::new(
+            child,
+            inside_table,
+            inside_link,
+            Kind::Paragraph,
+        ));
+    }
+
+    // Chrome contenteditable 回车会产生 <div> 行块；普通无特殊角色的 <div>
+    // （非代码包装层、非 mermaid 外壳、非告警框）按段落处理以防两行粘连
+    if tag == "div" && !child.has_class("mdr-code-wrapper") && !child.has_class("mdr-mermaid-block")
+    {
+        return Child::Frame(Frame::new(
+            child,
+            inside_table,
+            inside_link,
+            Kind::Paragraph,
+        ));
     }
 
     if tag == "blockquote" {
-        return Child::Frame(Frame::new(child, inside_table, inside_link, Kind::Blockquote));
+        return Child::Frame(Frame::new(
+            child,
+            inside_table,
+            inside_link,
+            Kind::Blockquote,
+        ));
     }
 
     if tag == "strong" || tag == "b" {
-        return Child::Frame(Frame::new(child, inside_table, inside_link, Kind::Wrap("**", "**")));
+        return Child::Frame(Frame::new(
+            child,
+            inside_table,
+            inside_link,
+            Kind::Wrap("**", "**"),
+        ));
     }
     if tag == "em" || tag == "i" {
-        return Child::Frame(Frame::new(child, inside_table, inside_link, Kind::Wrap("*", "*")));
+        return Child::Frame(Frame::new(
+            child,
+            inside_table,
+            inside_link,
+            Kind::Wrap("*", "*"),
+        ));
     }
     if tag == "del" || tag == "s" || tag == "strike" {
-        return Child::Frame(Frame::new(child, inside_table, inside_link, Kind::Wrap("~~", "~~")));
+        return Child::Frame(Frame::new(
+            child,
+            inside_table,
+            inside_link,
+            Kind::Wrap("~~", "~~"),
+        ));
     }
     if tag == "sub" {
-        return Child::Frame(Frame::new(child, inside_table, inside_link, Kind::Wrap("~", "~")));
+        return Child::Frame(Frame::new(
+            child,
+            inside_table,
+            inside_link,
+            Kind::Wrap("~", "~"),
+        ));
     }
     if tag == "sup" {
-        return Child::Frame(Frame::new(child, inside_table, inside_link, Kind::Wrap("^", "^")));
+        return Child::Frame(Frame::new(
+            child,
+            inside_table,
+            inside_link,
+            Kind::Wrap("^", "^"),
+        ));
     }
     if tag == "mark" {
-        return Child::Frame(Frame::new(child, inside_table, inside_link, Kind::Wrap("==", "==")));
+        return Child::Frame(Frame::new(
+            child,
+            inside_table,
+            inside_link,
+            Kind::Wrap("==", "=="),
+        ));
+    }
+    if tag == "ins" {
+        return Child::Frame(Frame::new(
+            child,
+            inside_table,
+            inside_link,
+            Kind::Wrap("++", "++"),
+        ));
     }
 
     // 链接与图片：地址括号转义，链接文本内的 `]` 转义
     if tag == "a" {
         let href = escape_link_url(child.attr("href").unwrap_or(""));
-        return Child::Frame(Frame::new(
-            child,
-            inside_table,
-            true,
-            Kind::Link { href },
-        ));
+        return Child::Frame(Frame::new(child, inside_table, true, Kind::Link { href }));
     }
 
     // 无序 / 有序 / 任务列表：任务项同样按子节点序列化（保留行内格式与嵌套结构），
@@ -392,7 +506,7 @@ fn normal_child<'a>(
         let start = if ordered {
             child
                 .attr("start")
-                .and_then(|v| v.parse::<usize>().ok())
+                .and_then(|v| v.parse::<i64>().ok())
                 .unwrap_or(1)
         } else {
             1
@@ -401,7 +515,12 @@ fn normal_child<'a>(
             child,
             inside_table,
             inside_link,
-            Kind::List { ordered, start, next_idx: 0, emitted: false },
+            Kind::List {
+                ordered,
+                start,
+                next_idx: 0,
+                emitted: false,
+            },
         ));
     }
 
@@ -414,48 +533,78 @@ fn normal_child<'a>(
         return Child::Frame(Frame::new(child, inside_table, inside_link, Kind::Table));
     }
 
-    Child::Frame(Frame::new(child, inside_table, inside_link, Kind::PassThrough))
+    Child::Frame(Frame::new(
+        child,
+        inside_table,
+        inside_link,
+        Kind::PassThrough,
+    ))
 }
 
 /// 依据当前帧角色决定下一个子节点的去处（过滤、建帧或直接产出）。
 fn decide_child<'a>(top: &mut Frame<'a>, child: &'a DomNode) -> Child<'a> {
     match &mut top.kind {
         // 列表只吃 li：非 li 子节点忽略；条目间以换行分隔
-        Kind::List { ordered, start, next_idx, emitted } => {
+        Kind::List {
+            ordered,
+            start,
+            next_idx,
+            emitted,
+        } => {
             if child.tag != "li" {
                 return Child::Skip;
             }
             let idx = *next_idx;
             *next_idx += 1;
-            let task = child.find_descendant(&|n| {
-                n.tag == "input" && n.attr("type") == Some("checkbox")
-            });
+            let task = child.find_own_task_checkbox();
             let marker = match task {
                 Some(input) => format!(
                     "- [{}] ",
-                    if input.attr("checked") == Some("true") { "x" } else { " " }
+                    if input.attr("checked") == Some("true") {
+                        "x"
+                    } else {
+                        " "
+                    }
                 ),
-                None if *ordered => format!("{}. ", *start + idx),
+                None if *ordered => format!("{}. ", start.saturating_add(idx as i64)),
                 None => "- ".to_string(),
             };
             if *emitted {
                 top.out.push('\n');
             }
             *emitted = true;
-            Child::Frame(Frame::new(child, top.inside_table, top.inside_link, Kind::ListItem { marker }))
+            Child::Frame(Frame::new(
+                child,
+                top.inside_table,
+                top.inside_link,
+                Kind::ListItem { marker },
+            ))
         }
         // 表格行收集仅限直接结构（thead/tbody/tfoot > tr 或无分节的 table > tr）：
         // 全后代收集会把嵌套表格的行误并入外层，产出结构损坏的 Markdown
         Kind::Table => match child.tag.as_str() {
-            "thead" | "tbody" | "tfoot" => {
-                Child::Frame(Frame::new(child, top.inside_table, top.inside_link, Kind::TableSection))
-            }
-            "tr" => Child::Frame(Frame::new(child, top.inside_table, top.inside_link, Kind::TableRow)),
+            "thead" | "tbody" | "tfoot" => Child::Frame(Frame::new(
+                child,
+                top.inside_table,
+                top.inside_link,
+                Kind::TableSection,
+            )),
+            "tr" => Child::Frame(Frame::new(
+                child,
+                top.inside_table,
+                top.inside_link,
+                Kind::TableRow,
+            )),
             _ => Child::Skip,
         },
         Kind::TableSection => {
             if child.tag == "tr" {
-                Child::Frame(Frame::new(child, top.inside_table, top.inside_link, Kind::TableRow))
+                Child::Frame(Frame::new(
+                    child,
+                    top.inside_table,
+                    top.inside_link,
+                    Kind::TableRow,
+                ))
             } else {
                 Child::Skip
             }
@@ -648,7 +797,7 @@ fn serialize_children(root: &DomNode, inside_table: bool) -> String {
 /// 深度超过 [`MAX_SNAPSHOT_DEPTH`] 直接报错走回退。
 pub fn parse_snapshot(value: &wasm_bindgen::JsValue) -> Result<DomNode, String> {
     use js_sys::{Array, Object, Reflect};
-    use wasm_bindgen::JsValue;
+    use wasm_bindgen::{JsCast, JsValue};
 
     fn prop(holder: &JsValue, key: &str) -> Result<JsValue, String> {
         Reflect::get(holder, &JsValue::from_str(key))
@@ -702,10 +851,10 @@ pub fn parse_snapshot(value: &wasm_bindgen::JsValue) -> Result<DomNode, String> 
         let mut classes = Vec::new();
         let classes_prop = prop(value, "classes")?;
         if !missing(&classes_prop) {
-            if !classes_prop.is_array() {
+            if !Array::is_array(&classes_prop) {
                 return Err("field classes must be an array".to_string());
             }
-            let arr = Array::from(&classes_prop);
+            let arr: Array = classes_prop.unchecked_into();
             for i in 0..arr.length() {
                 classes.push(as_string(&arr.get(i), "classes[]")?);
             }
@@ -728,8 +877,10 @@ pub fn parse_snapshot(value: &wasm_bindgen::JsValue) -> Result<DomNode, String> 
         let mut pending = Vec::new();
         let children_prop = prop(value, "children")?;
         if !missing(&children_prop) {
-            let arr = Array::try_from(children_prop)
-                .map_err(|_| "field children must be an array".to_string())?;
+            if !Array::is_array(&children_prop) {
+                return Err("field children must be an array".to_string());
+            }
+            let arr: Array = children_prop.unchecked_into();
             // 倒序入栈，弹出顺序即文档顺序
             for i in (0..arr.length()).rev() {
                 pending.push(arr.get(i));
@@ -782,6 +933,7 @@ pub fn parse_snapshot(value: &wasm_bindgen::JsValue) -> Result<DomNode, String> 
     Ok(root)
 }
 
+#[cfg(any(not(target_arch = "wasm32"), test))]
 /// 迭代式深度校验：超限报错走回退（wasm 端在解析时同步检查）。
 fn check_snapshot_depth(root: &DomNode) -> Result<(), String> {
     let mut stack: Vec<(&DomNode, usize)> = vec![(root, 0)];
@@ -849,10 +1001,7 @@ mod tests {
                 ),
             ],
         );
-        assert_eq!(
-            dom_to_markdown(&root),
-            "# 标题\n\n第一段 **加粗** 结束\n"
-        );
+        assert_eq!(dom_to_markdown(&root), "# 标题\n\n第一段 **加粗** 结束\n");
     }
 
     #[test]
@@ -866,11 +1015,8 @@ mod tests {
     fn serializes_code_blocks_with_language() {
         let pre = element(
             "pre",
-            vec![element(
-                "code",
-                vec![text("fn main() {}\n\n\n")],
-            )
-            .with_classes(&["language-rust", "hljs"])],
+            vec![element("code", vec![text("fn main() {}\n\n\n")])
+                .with_classes(&["language-rust", "hljs"])],
         );
         let root = element("article", vec![pre]);
         assert_eq!(dom_to_markdown(&root), "```rust\nfn main() {}\n```\n");
@@ -987,11 +1133,7 @@ mod tests {
     fn picks_longer_fence_for_backtick_content() {
         let pre = element(
             "pre",
-            vec![element(
-                "code",
-                vec![text("code\n```\nmore")],
-            )
-            .with_classes(&["language-md"])],
+            vec![element("code", vec![text("code\n```\nmore")]).with_classes(&["language-md"])],
         );
         let root = element("article", vec![pre]);
         // 内容含三反引号行时围栏加长为四反引号，避免提前闭合
@@ -1013,18 +1155,12 @@ mod tests {
         let row = |cells: &[&str]| {
             element(
                 "tr",
-                cells
-                    .iter()
-                    .map(|c| element("td", vec![text(c)]))
-                    .collect(),
+                cells.iter().map(|c| element("td", vec![text(c)])).collect(),
             )
         };
         let root = element(
             "article",
-            vec![element(
-                "table",
-                vec![row(&["a | b", "c"]), row(&["only"])],
-            )],
+            vec![element("table", vec![row(&["a | b", "c"]), row(&["only"])])],
         );
         assert_eq!(
             dom_to_markdown(&root),
@@ -1086,8 +1222,8 @@ mod tests {
             .with_classes(classes)
         };
         let inline = make_katex(&["katex"]);
-        let display = element("span", vec![make_katex(&["katex"])])
-            .with_classes(&["katex-display"]);
+        let display =
+            element("span", vec![make_katex(&["katex"])]).with_classes(&["katex-display"]);
         let root = element("article", vec![inline, display]);
         assert_eq!(dom_to_markdown(&root), "$x^2$\n$$\nx^2\n$$\n");
     }
@@ -1127,7 +1263,10 @@ mod tests {
                 vec![element("code", vec![mermaid_div]).with_classes(&["language-mermaid"])],
             )],
         );
-        assert_eq!(dom_to_markdown(&root), "```mermaid\ngraph TD; A-->B;\n```\n");
+        assert_eq!(
+            dom_to_markdown(&root),
+            "```mermaid\ngraph TD; A-->B;\n```\n"
+        );
     }
 
     #[test]
@@ -1163,10 +1302,10 @@ mod tests {
                     ]),
                     row(vec![
                         element("td", vec![element("code", vec![text("create_task")])]),
-                        element("td", vec![
-                            text("创建 "),
-                            element("strong", vec![text("任务")]),
-                        ]),
+                        element(
+                            "td",
+                            vec![text("创建 "), element("strong", vec![text("任务")])],
+                        ),
                     ]),
                 ],
             )],
@@ -1199,7 +1338,10 @@ mod tests {
     #[test]
     fn escapes_emphasis_and_structure_markers_in_text() {
         // `]` 只在链接文本内转义；正文中闭合方括号无需转义
-        let root = element("article", vec![element("p", vec![text("a *b* _c_ #d [e]")])]);
+        let root = element(
+            "article",
+            vec![element("p", vec![text("a *b* _c_ #d [e]")])],
+        );
         assert_eq!(dom_to_markdown(&root), "a \\*b\\* \\_c\\_ \\#d \\[e]\n");
     }
 
@@ -1233,7 +1375,10 @@ mod tests {
 
     #[test]
     fn keeps_plain_text_unescaped() {
-        let root = element("article", vec![element("p", vec![text("普通 text 1.2 (x) a|b")])]);
+        let root = element(
+            "article",
+            vec![element("p", vec![text("普通 text 1.2 (x) a|b")])],
+        );
         assert_eq!(dom_to_markdown(&root), "普通 text 1.2 (x) a|b\n");
     }
 
@@ -1247,5 +1392,66 @@ mod tests {
         let root = element("article", vec![node]);
         let expected = format!("{}deep{}\n", "*".repeat(10_000), "*".repeat(10_000));
         assert_eq!(dom_to_markdown(&root), expected);
+    }
+
+    #[test]
+    fn ignores_heading_anchor_helper_inside_headings() {
+        let h1 = element(
+            "h1",
+            vec![
+                element("a", vec![]).with_classes(&["mdr-heading-anchor"]),
+                text("Title"),
+            ],
+        );
+        let root = element("article", vec![h1]);
+        assert_eq!(dom_to_markdown(&root), "# Title\n");
+    }
+
+    #[test]
+    fn nested_task_list_does_not_corrupt_parent_list_item() {
+        let subtask = element(
+            "ul",
+            vec![element(
+                "li",
+                vec![
+                    element("input", vec![])
+                        .with_attr("type", "checkbox")
+                        .with_attr("checked", "true"),
+                    text(" Child"),
+                ],
+            )],
+        );
+        let root = element(
+            "article",
+            vec![element(
+                "ul",
+                vec![element("li", vec![text("Parent"), subtask])],
+            )],
+        );
+        assert_eq!(dom_to_markdown(&root), "- Parent\n  - [x] Child\n");
+    }
+
+    #[test]
+    fn serializes_contenteditable_divs_and_toc() {
+        let root = element(
+            "article",
+            vec![
+                element("div", vec![text("Line 1")]),
+                element("div", vec![text("Line 2")]),
+                element("div", vec![text("ignored rendered toc")]).with_classes(&["mdr-toc"]),
+            ],
+        );
+        assert_eq!(dom_to_markdown(&root), "Line 1\n\nLine 2\n\n[TOC]\n");
+    }
+
+    #[test]
+    fn checks_snapshot_depth_limit() {
+        let mut ok_node = text("leaf");
+        for _ in 0..super::MAX_SNAPSHOT_DEPTH {
+            ok_node = element("span", vec![ok_node]);
+        }
+        assert!(super::check_snapshot_depth(&ok_node).is_ok());
+        let too_deep = element("span", vec![ok_node]);
+        assert!(super::check_snapshot_depth(&too_deep).is_err());
     }
 }

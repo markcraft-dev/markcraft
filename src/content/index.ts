@@ -22,13 +22,35 @@ function isRawMarkdownDocument(isLocal: boolean, contentType: string | undefined
   // 远程站点经常使用 .md 路径提供已经渲染好的 HTML 页面（例如代码托管平台）。
   // 只有明确返回文本，或明确呈现为原始文本的 <pre> 页面，才交给阅读器接管。
   const normalizedType = contentType?.split(';', 1)[0].trim().toLowerCase()
-  if (normalizedType === 'text/markdown' || normalizedType === 'text/plain') return true
+  if (
+    normalizedType === 'text/markdown' ||
+    normalizedType === 'text/x-markdown' ||
+    normalizedType === 'text/plain'
+  ) {
+    return true
+  }
   return normalizedType === 'application/octet-stream' && hasPreformattedContent
 }
 
-/** Chrome 本地目录列表页由内联脚本调用 addRow(...) 渲染，可作为目录识别的强信号。 */
-function looksLikeLocalDirectoryListing(): boolean {
-  return Array.from(document.scripts).some((script) => (script.textContent || '').includes('addRow('))
+/**
+ * 识别 Chrome 本地目录列表页（`net/base/resources/dir_header.html`）：
+ * 要求同时满足 HTML 文档、目录表格 `#tbody`、以及内联脚本包含 `start(` 和 `addRow(`，
+ * 防止包含 `function addRow(){}` 的普通本地 `.html` 页面被误接管。
+ */
+function looksLikeLocalDirectoryListing(cleanPath: string): boolean {
+  const lower = cleanPath.toLowerCase()
+  if (lower.endsWith('.html') || lower.endsWith('.htm') || lower.endsWith('.xhtml')) {
+    return false
+  }
+  if (document.contentType !== 'text/html') return false
+  if (!document.getElementById('tbody')) return false
+  if (!document.getElementById('header') && !document.getElementById('parentDirLinkBox')) {
+    return false
+  }
+  return Array.from(document.scripts).some((script) => {
+    const code = script.textContent || ''
+    return code.includes('addRow(') && code.includes('start(')
+  })
 }
 
 function init() {
@@ -45,17 +67,12 @@ function init() {
   const isLocal = window.location.protocol === 'file:'
   const rawPath = window.location.pathname
   const cleanPath = rawPath.split('?')[0].split('#')[0]
-  const filename = cleanPath.slice(cleanPath.lastIndexOf('/') + 1)
 
   const isMd = isMarkdownPath(cleanPath)
-  // 目录判定：尾斜杠、无扩展名，或页面本身是 Chrome 的 addRow 目录列表——
-  // 「v1.2」这类含点目录名不再被误判为文件
-  const isDir =
-    isLocal &&
-    (cleanPath.endsWith('/') || !filename.includes('.') || looksLikeLocalDirectoryListing())
+  // 目录判定：尾斜杠或确为 Chrome 目录列表页（不再把 Makefile/LICENSE 等无后缀文件误判为目录）
+  const isDir = isLocal && (cleanPath.endsWith('/') || looksLikeLocalDirectoryListing(cleanPath))
 
   const preElements = Array.from(document.querySelectorAll('pre'))
-  const preEl = preElements[0] ?? null
 
   // 远程 .md HTML 页面可能是平台渲染结果，不能仅凭后缀覆盖原页面。
   if (isMd && !isRawMarkdownDocument(isLocal, document.contentType, preElements.length > 0)) {
@@ -67,17 +84,9 @@ function init() {
     return
   }
 
-  // 文件才做扩展名复核（目录名可以含点，如 v1.2）
-  if (!isDir && filename.includes('.')) {
-    const ext = filename.slice(filename.lastIndexOf('.')).toLowerCase()
-    if (!MARKDOWN_EXTENSIONS.has(ext)) {
-      return
-    }
-  }
-
   // Set required attributes for Markdown Reader stylesheet
   document.documentElement.setAttribute('mdr-loaded', '')
-  document.body.classList.add('mdr', 'mdr-pre')
+  document.body.classList.add('mdr')
 
   // Extract raw markdown content from <pre> if viewing a file
   let rawContent = ''
@@ -88,8 +97,8 @@ function init() {
   } else if (!isDir) {
     rawContent = document.body.innerText
   } else {
-    rawContent = `# ${t('uiFolderDocTitle', '文件夹目录')}\n\n${t(
-      'uiFolderDocBody',
+    rawContent = `# ${t('ui_folder_doc_title', '文件夹目录')}\n\n${t(
+      'ui_folder_doc_body',
       '请在左侧侧边栏中选择要阅读的 Markdown 文件。'
     )}`
   }

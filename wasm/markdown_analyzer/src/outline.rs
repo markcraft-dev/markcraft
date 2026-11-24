@@ -67,7 +67,8 @@ pub fn build_outline(headings: &[HeadingInput], max_level: i64) -> OutlineResult
             base => base,
         };
         let slug = unique_slug(&base, &mut used_slugs);
-        let level = heading.level;
+        // 钳制标题层级在合法范围 1..=6，防止异常输入构造超深嵌套引发 assemble_tree 递归爆栈
+        let level = heading.level.clamp(1, 6);
         let id = idx as i64;
 
         while let Some((_, top_level)) = stack.last() {
@@ -149,7 +150,13 @@ mod tests {
     #[test]
     fn builds_tree_and_flat_list() {
         let result = build_outline(
-            &headings(&[("Top", 1), ("Sub A", 2), ("Deep", 3), ("Sub B", 2), ("Second", 1)]),
+            &headings(&[
+                ("Top", 1),
+                ("Sub A", 2),
+                ("Deep", 3),
+                ("Sub B", 2),
+                ("Second", 1),
+            ]),
             6,
         );
         assert_eq!(result.list.len(), 5);
@@ -168,7 +175,14 @@ mod tests {
     fn dedupes_slugs_like_js() {
         let result = build_outline(&headings(&[("同一名", 2), ("同一名", 2), ("同一名", 2)]), 6);
         let hrefs: Vec<&str> = result.list.iter().map(|e| e.href.as_str()).collect();
-        assert_eq!(hrefs, vec!["#%E5%90%8C%E4%B8%80%E5%90%8D", "#%E5%90%8C%E4%B8%80%E5%90%8D-1", "#%E5%90%8C%E4%B8%80%E5%90%8D-2"]);
+        assert_eq!(
+            hrefs,
+            vec![
+                "#%E5%90%8C%E4%B8%80%E5%90%8D",
+                "#%E5%90%8C%E4%B8%80%E5%90%8D-1",
+                "#%E5%90%8C%E4%B8%80%E5%90%8D-2"
+            ]
+        );
     }
 
     #[test]

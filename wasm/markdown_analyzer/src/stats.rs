@@ -8,7 +8,7 @@ pub struct DocStats {
     pub minutes: i64,
 }
 
-/// CJK 表意/音节字符（含中日韩标点）：按字计数，不参与拉丁词聚合。
+/// CJK 表意/音节字符（含中日韩标点与全角标点）：按字计数，不参与拉丁词聚合。
 fn is_cjk(c: char) -> bool {
     matches!(
         c as u32,
@@ -18,6 +18,7 @@ fn is_cjk(c: char) -> bool {
             | 0x4E00..=0x9FFF // CJK 统一表意文字
             | 0xAC00..=0xD7AF // 谚文音节
             | 0xF900..=0xFAFF // CJK 兼容表意
+            | 0xFF00..=0xFFEF // 半角及全角标点（如 ，！？（））
     )
 }
 
@@ -33,13 +34,11 @@ pub fn doc_stats(raw: &str) -> DocStats {
             continue;
         }
         if is_cjk(c) {
-            words += c.len_utf16() as i64;
+            words += 1;
             in_word = false;
-        } else {
-            if !in_word {
-                words += 1;
-                in_word = true;
-            }
+        } else if !in_word {
+            words += 1;
+            in_word = true;
         }
     }
     let minutes = ((words as f64 / 400.0).ceil() as i64).max(1);

@@ -1,11 +1,44 @@
 //! 标题 slug 生成：复刻 JavaScript 版 `generateSlug` 的字符过滤与 `encodeURIComponent` 行为。
 
-/// JS 过滤正则保留 `\p{L}\p{M}\p{Nd}\p{Nl}\p{Pc}`、连字符与空格。
-/// std 无完整 Unicode 类别表，采用以下等价近似：
-/// - `is_alphabetic`（Alphabetic 属性）是 `\p{L} ∪ \p{Nl}` 的超集，且命中的附加字符基本属于 `\p{M}`，均属保留类别；
-/// - `\p{Nd}` 用 `is_numeric` 近似（额外保留了极少出现的 `\p{No}` 字符）。
+/// Unicode 组合音符/变音记号常用区间（补足 `char::is_alphabetic()` 未覆盖的 `\p{M}`，
+/// 例如 macOS NFD `"cafe\u{0301}"` 与 `'İ'.to_lowercase()` 产出的 `\u{0307}`）。
+fn is_combining_mark(c: char) -> bool {
+    matches!(
+        c as u32,
+        0x0300..=0x036F   // Combining Diacritical Marks
+            | 0x1AB0..=0x1AFF // Combining Diacritical Marks Extended
+            | 0x1DC0..=0x1DFF // Combining Diacritical Marks Supplement
+            | 0x20D0..=0x20FF // Combining Diacritical Marks for Symbols
+            | 0x3099..=0x309A // Kana Combining Voiced Sound Marks
+            | 0xFE20..=0xFE2F // Combining Half Marks
+    )
+}
+
+/// Unicode 连接符标点 `\p{Pc}` 完整集合（共 10 个码位）。
+fn is_connector_punct(c: char) -> bool {
+    matches!(
+        c,
+        '_' | '\u{203F}'
+            | '\u{2040}'
+            | '\u{2054}'
+            | '\u{FE33}'
+            | '\u{FE34}'
+            | '\u{FE4D}'
+            | '\u{FE4E}'
+            | '\u{FE4F}'
+            | '\u{FF3F}'
+    )
+}
+
+/// 与 JS 版 `slug.ts` 保持一致：保留 `\p{L}\p{M}\p{N}\p{Pc}`、连字符与空格。
 fn is_slug_char(c: char) -> bool {
-    c == '-' || c == ' ' || c == '_' || c.is_ascii_alphanumeric() || c.is_alphabetic() || c.is_numeric()
+    c == '-'
+        || c == ' '
+        || is_connector_punct(c)
+        || c.is_ascii_alphanumeric()
+        || c.is_alphabetic()
+        || c.is_numeric()
+        || is_combining_mark(c)
 }
 
 /// 与 `encodeURIComponent` 保持一致：仅 `A-Z a-z 0-9 - _ . ! ~ * ' ( )` 不转义，
@@ -13,7 +46,9 @@ fn is_slug_char(c: char) -> bool {
 pub fn encode_uri_component(input: &str) -> String {
     let mut out = String::with_capacity(input.len());
     for c in input.chars() {
-        if c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.' | '!' | '~' | '*' | '\'' | '(' | ')') {
+        if c.is_ascii_alphanumeric()
+            || matches!(c, '-' | '_' | '.' | '!' | '~' | '*' | '\'' | '(' | ')')
+        {
             out.push(c);
         } else {
             let mut buf = [0u8; 4];
@@ -52,7 +87,10 @@ mod tests {
 
     #[test]
     fn slugifies_cjk_and_ascii() {
-        assert_eq!(slugify("中文 标题"), "%E4%B8%AD%E6%96%87-%E6%A0%87%E9%A2%98");
+        assert_eq!(
+            slugify("中文 标题"),
+            "%E4%B8%AD%E6%96%87-%E6%A0%87%E9%A2%98"
+        );
         assert_eq!(slugify("Hello, World!"), "hello-world");
         // 首尾空格转成的连字符按 GitHub 行为修剪；中间连续空格保留为连续连字符
         assert_eq!(slugify("  Trim  Me  "), "trim--me");

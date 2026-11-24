@@ -1,13 +1,20 @@
 export type PageTheme = 'auto' | 'light' | 'sepia' | 'verdant' | 'dark' | 'nordic' | 'dracula'
 
-// auto 主题跟随系统深浅切换：监听器只挂一次，系统变更时实时重算并应用
+// auto 主题跟随系统深浅切换：监听器只挂一次，系统变更时实时重算并通知订阅方（如 Mermaid 重绘）
 let schemeListenerAttached = false
-// 用户显式选择的主题：系统变更回调仅在仍为 auto 时重算，避免覆盖用户已选的固定主题
 let requestedTheme: PageTheme = 'auto'
+const themeChangeListeners = new Set<(effectiveTheme: string) => void>()
 
-export function applyTheme(theme: PageTheme) {
+export function onEffectiveThemeChange(listener: (effectiveTheme: string) => void): () => void {
+  themeChangeListeners.add(listener)
+  return () => {
+    themeChangeListeners.delete(listener)
+  }
+}
+
+export function applyTheme(theme: PageTheme): string {
   requestedTheme = theme
-  let effectiveTheme = theme
+  let effectiveTheme: string = theme
   if (theme === 'auto') {
     const scheme = window.matchMedia?.('(prefers-color-scheme: dark)')
     effectiveTheme = scheme?.matches ? 'dark' : 'light'
@@ -23,7 +30,21 @@ export function applyTheme(theme: PageTheme) {
       }
     }
   }
+  const prev = document.documentElement.dataset.mdrTheme
   document.documentElement.dataset.mdrTheme = effectiveTheme
+  // 告知浏览器原生滚动条与表单控件同步深浅配色方案
+  const isDark = effectiveTheme === 'dark' || effectiveTheme === 'nordic' || effectiveTheme === 'dracula'
+  document.documentElement.style.colorScheme = isDark ? 'dark' : 'light'
+  if (prev && prev !== effectiveTheme) {
+    themeChangeListeners.forEach((fn) => {
+      try {
+        fn(effectiveTheme)
+      } catch {
+        // ignore
+      }
+    })
+  }
+  return effectiveTheme
 }
 
 const FONT_FAMILY_MAP: Record<string, string> = {

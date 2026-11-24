@@ -12,20 +12,102 @@ const rootDir = resolve(__dirname, '..')
 const outDir = resolve(rootDir, 'dist')
 const isWatch = process.argv.includes('--watch') || process.argv.includes('-w')
 
-function toAscii(str) {
-  return str.replace(/[\u007F-\uFFFF]/g, function(c) {
-    return '\\u' + ('0000' + c.charCodeAt(0).toString(16)).slice(-4)
-  })
+/**
+ * 将内容脚本样式表按顶层语句拆分为「必须保持顶层的规则（@charset/@font-face/@keyframes）」
+ * 与「普通样式/媒体查询规则」，并将后者包裹进 `@scope (:root[mdr-loaded]) { ... }`。
+ * 这样即使扩展在 github.com/*.md 或本地 .html 页注入了 content/style.css，只要 MarkCraft
+ * 未接管页面（未设置 :root[mdr-loaded]），也不会对宿主页产生任何 CSS 污染。
+ */
+function scopeContentCss(css) {
+  const topLevel = []
+  const scoped = []
+  const len = css.length
+  let i = 0
+
+  while (i < len) {
+    // 跳过空白与注释
+    while (i < len) {
+      const ch = css[i]
+      if (ch === ' ' || ch === '\t' || ch === '\n' || ch === '\r' || ch === '\f') {
+        i++
+      } else if (ch === '/' && css[i + 1] === '*') {
+        const end = css.indexOf('*/', i + 2)
+        i = end === -1 ? len : end + 2
+      } else {
+        break
+      }
+    }
+    if (i >= len) break
+
+    const start = i
+    let depth = 0
+    let quote = ''
+    while (i < len) {
+      const ch = css[i]
+      if (quote) {
+        if (ch === '\\') {
+          i += 2
+          continue
+        }
+        if (ch === quote) quote = ''
+        i++
+        continue
+      }
+      if (ch === '/' && css[i + 1] === '*') {
+        const end = css.indexOf('*/', i + 2)
+        i = end === -1 ? len : end + 2
+        continue
+      }
+      if (ch === '"' || ch === "'") {
+        quote = ch
+        i++
+        continue
+      }
+      if (ch === '{') {
+        depth++
+        i++
+        continue
+      }
+      if (ch === '}') {
+        depth--
+        i++
+        if (depth <= 0) break
+        continue
+      }
+      if (ch === ';' && depth === 0) {
+        i++
+        break
+      }
+      i++
+    }
+
+    const stmt = css.slice(start, i).trim()
+    if (!stmt) continue
+    // @charset/@font-face/@keyframes 必须位于顶层；
+    // 已显式以 :root[mdr-loaded] 限定的主题变量规则也保持顶层，因为 @scope (:root[mdr-loaded])
+    // 内部不带 :scope 的 :root[mdr-loaded] 选择器不会匹配作用域根节点本身。
+    if (/^@(charset|font-face|(?:-webkit-)?keyframes)\b/i.test(stmt) || /^:root\[mdr-loaded\]/.test(stmt)) {
+      topLevel.push(stmt)
+    } else {
+      scoped.push(stmt)
+    }
+  }
+
+  return `${topLevel.join('\n')}\n@scope (:root[mdr-loaded]) {\n${scoped.join('\n')}\n}\n`
 }
 
-async function copyDir(src, dest) {
+async function copyDir(src, dest, options = {}) {
+  const skipDirs = new Set(options.skipDirs || [])
   await fs.promises.mkdir(dest, { recursive: true })
   const entries = await fs.promises.readdir(src, { withFileTypes: true })
   for (const entry of entries) {
+    // 过滤 macOS .DS_Store 等隐藏杂项文件
+    if (entry.name.startsWith('.')) continue
     const srcPath = resolve(src, entry.name)
     const destPath = resolve(dest, entry.name)
     if (entry.isDirectory()) {
-      await copyDir(srcPath, destPath)
+      if (skipDirs.has(entry.name)) continue
+      await copyDir(srcPath, destPath, options)
     } else {
       await fs.promises.copyFile(srcPath, destPath)
     }
@@ -52,10 +134,11 @@ async function runBuild() {
     }
     fs.mkdirSync(outDir, { recursive: true })
 
-    // 1. Build Popup, Options & Resources HTML
+    // 1. Build Popup & Options HTML（关闭 publicDir 自动复制，由步骤 4 精准拷贝所需静态资源）
     await build({
       root: rootDir,
       logLevel: 'warn',
+      publicDir: false,
       plugins: [vue(), UnoCSS(), wasm(), topLevelAwait()],
       resolve: {
         alias: { '@': resolve(rootDir, 'src') }
@@ -96,13 +179,7 @@ async function runBuild() {
     }
 
     // 2. Build Content Script (IIFE global bundle)
-    // 说明（审计 t3-F7/F23 决策留痕）：
-    // - 内容脚本必须是单文件 IIFE（MV3 不支持 ESM content script），无法分包；
-    //   体积主要来自 mermaid/katex/highlight.js，按需加载属结构性专项。
-    // - run_at=document_start 保持不变：init 本就等 DOMContentLoaded，改
-    //   document_idle 只会让接管更晚（text/plain 页出现原文闪烁）。
-    // - sourcemap 策略：不生成（产物体积与源码暴露考量）；排查问题用本地
-    //   dev 构建。toAscii 后处理会使任何 map 失效。
+    // 使用 esbuild.charset='ascii' 安全输出纯 ASCII 转义（不破坏正则/代理对），避免非 UTF-8 文本页解码异常。
     await build({
       root: rootDir,
       logLevel: 'warn',
@@ -110,6 +187,9 @@ async function runBuild() {
       plugins: [vue(), UnoCSS(), wasm(), topLevelAwait()],
       resolve: {
         alias: { '@': resolve(rootDir, 'src') }
+      },
+      esbuild: {
+        charset: 'ascii'
       },
       define: {
         'process.env.NODE_ENV': JSON.stringify(isWatch ? 'development' : 'production')
@@ -150,23 +230,32 @@ async function runBuild() {
       }
     })
 
-    // 4. Copy static assets, locales, manifest.json
+    // 4. Copy static assets, locales, manifest.json & runtime WASM binaries only
     await fs.promises.copyFile(
       resolve(rootDir, 'public/manifest.json'),
       resolve(outDir, 'manifest.json')
     )
-    await copyDir(resolve(rootDir, 'public/assets'), resolve(outDir, 'assets'))
+    // 跳过未被引用的 18MB 遗留字体目录，仅拷贝图标与矢量 Logo
+    await copyDir(resolve(rootDir, 'public/assets'), resolve(outDir, 'assets'), {
+      skipDirs: ['fonts']
+    })
     await copyDir(resolve(rootDir, 'public/_locales'), resolve(outDir, '_locales'))
-    if (fs.existsSync(resolve(rootDir, 'src/content/wasm'))) {
-      await copyDir(resolve(rootDir, 'src/content/wasm'), resolve(outDir, 'content/wasm'))
+    const wasmSrcDir = resolve(rootDir, 'src/content/wasm')
+    const wasmDestDir = resolve(outDir, 'content/wasm')
+    await fs.promises.mkdir(wasmDestDir, { recursive: true })
+    for (const wasmFile of ['markdown_analyzer.js', 'markdown_analyzer_bg.wasm']) {
+      const srcFile = resolve(wasmSrcDir, wasmFile)
+      if (fs.existsSync(srcFile)) {
+        await fs.promises.copyFile(srcFile, resolve(wasmDestDir, wasmFile))
+      }
     }
 
-    // 5. Post-process UTF-8 encoding (convert non-ASCII code points in content script to standard \uXXXX escapes)
-    const contentScriptPath = resolve(outDir, 'content/index.global.js')
-    if (fs.existsSync(contentScriptPath)) {
-      const raw = await fs.promises.readFile(contentScriptPath, 'utf8')
-      const safeAscii = toAscii(raw)
-      await fs.promises.writeFile(contentScriptPath, safeAscii, 'utf8')
+    // 5. Scope content/style.css into @scope (:root[mdr-loaded]) to eliminate host-page CSS leakage
+    const contentCssPath = resolve(outDir, 'content/style.css')
+    if (fs.existsSync(contentCssPath)) {
+      const rawCss = await fs.promises.readFile(contentCssPath, 'utf8')
+      const scopedCss = scopeContentCss(rawCss)
+      await fs.promises.writeFile(contentCssPath, scopedCss, 'utf8')
     }
 
     // 6. Ensure correct permissions
@@ -180,15 +269,17 @@ async function runBuild() {
     }
     await chmodRecursive(outDir)
 
-    // 7. Verify every file referenced by manifest.json actually exists in dist/:
-    //    Vite 升级若改动产物命名（如 content/style.css），构建当场失败而不是
-    //    扩展运行时静默 404
+    // 7. Verify every file referenced by manifest.json actually exists in dist/
     verifyManifestReferences(outDir)
 
     const elapsed = ((Date.now() - startTime) / 1000).toFixed(2)
     console.log(`✨ Build completed in ${elapsed}s! Output ready in dist/`)
   } catch (err) {
     console.error('❌ Build failed:', err)
+    if (!isWatch) {
+      process.exitCode = 1
+      throw err
+    }
   } finally {
     isBuilding = false
     if (pendingBuild) {
@@ -238,6 +329,11 @@ function verifyManifestReferences(outDir) {
     ;(war.resources ?? []).forEach(check)
   }
   Object.values(manifest.icons ?? {}).forEach(check)
+  if (typeof manifest.action?.default_icon === 'string') {
+    check(manifest.action.default_icon)
+  } else if (manifest.action?.default_icon && typeof manifest.action.default_icon === 'object') {
+    Object.values(manifest.action.default_icon).forEach(check)
+  }
   if (manifest.action?.default_popup) check(manifest.action.default_popup)
   if (manifest.options_page) check(manifest.options_page)
   if (manifest.options_ui?.page) check(manifest.options_ui.page)

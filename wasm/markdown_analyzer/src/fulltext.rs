@@ -10,25 +10,23 @@
 
 use serde::{Deserialize, Serialize};
 use std::cell::RefCell;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 /// 标题命中的权重（标题加权 > 正文）。
 const TITLE_WEIGHT: u32 = 5;
 /// 正文命中的权重。
 const BODY_WEIGHT: u32 = 1;
-/// 默认返回条数上限（与 palette 的 FILTERED_LIMIT 同量级，内容 tab 略放宽）。
-const DEFAULT_LIMIT: usize = 20;
 /// 搜索条数硬上限：防止调用方误传超大 limit 导致序列化风暴。
 const MAX_LIMIT: usize = 50;
 /// 摘要半径：命中词前后各取多少字符。
 const SNIPPET_RADIUS: usize = 60;
 
-/// CJK 范围与 stats.rs 的 is_cjk 保持一致。
+/// CJK 检索字符范围：仅包含表意文字与音节字符，排除 CJK 标点/全角空格（0x3000..=0x303F），
+/// 防止 `。`/`「`/`　` 被当作检索词元在 OR 评分中污染召回排序。
 fn is_cjk(c: char) -> bool {
     matches!(
         c as u32,
-        0x3000..=0x303F   // CJK 符号与标点
-            | 0x3040..=0x30FF // 平假名 / 片假名
+        0x3040..=0x30FF // 平假名 / 片假名
             | 0x3400..=0x4DBF // CJK 扩展 A
             | 0x4E00..=0x9FFF // CJK 统一表意文字
             | 0xAC00..=0xD7AF // 谚文音节
@@ -41,19 +39,21 @@ fn is_latin_token(token: &str) -> bool {
 }
 
 /// 分词：返回小写词元序列。CJK 按字，拉丁/数字按连续串，其余字符为分隔符。
+/// 按原始字符遍历并仅对 ASCII 做小写（1:1 映射），杜绝 `İ`（U+0130）等
+/// Unicode 1→2 小写展开导致词元切裂或位置漂移。
 fn tokenize(text: &str) -> Vec<String> {
     let mut tokens = Vec::new();
     let mut latin = String::new();
-    for c in text.chars().flat_map(|c| c.to_lowercase()) {
-        if c.is_ascii_alphanumeric() {
-            latin.push(c);
+    for raw_ch in text.chars() {
+        if raw_ch.is_ascii_alphanumeric() {
+            latin.push(raw_ch.to_ascii_lowercase());
             continue;
         }
         if !latin.is_empty() {
             tokens.push(std::mem::take(&mut latin));
         }
-        if is_cjk(c) {
-            tokens.push(c.to_string());
+        if is_cjk(raw_ch) {
+            tokens.push(raw_ch.to_string());
         }
         // 其余字符（空白/标点/emoji）均为分隔符
     }
@@ -63,30 +63,31 @@ fn tokenize(text: &str) -> Vec<String> {
     tokens
 }
 
-/// 带位置的分词：返回 (词元, 起始字符下标, 结束字符下标)，供摘要定位。
+/// 带位置的分词：返回 (词元, 起始字符下标, 结束字符下标)，下标严格对应原始
+/// `text.chars()` 索引，供 `make_snippet` 安全切片与高亮定位。
 fn tokenize_with_spans(text: &str) -> Vec<(String, usize, usize)> {
     let mut spans = Vec::new();
     let mut latin = String::new();
     let mut latin_start = 0usize;
-    let mut char_idx = 0usize;
-    for c in text.chars().flat_map(|c| c.to_lowercase()) {
-        if c.is_ascii_alphanumeric() {
+    let mut total_chars = 0usize;
+    for (char_idx, raw_ch) in text.chars().enumerate() {
+        total_chars = char_idx + 1;
+        if raw_ch.is_ascii_alphanumeric() {
             if latin.is_empty() {
                 latin_start = char_idx;
             }
-            latin.push(c);
+            latin.push(raw_ch.to_ascii_lowercase());
         } else {
             if !latin.is_empty() {
                 spans.push((std::mem::take(&mut latin), latin_start, char_idx));
             }
-            if is_cjk(c) {
-                spans.push((c.to_string(), char_idx, char_idx + 1));
+            if is_cjk(raw_ch) {
+                spans.push((raw_ch.to_string(), char_idx, char_idx + 1));
             }
         }
-        char_idx += 1;
     }
     if !latin.is_empty() {
-        spans.push((latin, latin_start, char_idx));
+        spans.push((latin, latin_start, total_chars));
     }
     spans
 }
@@ -141,27 +142,40 @@ impl FulltextIndex {
                 *body_map.entry(t).or_insert(0) += 1;
             }
             for (token, count) in title_map {
-                index
-                    .postings
-                    .entry(token)
-                    .or_default()
-                    .push(Posting { doc: doc_idx, title: count, body: 0 });
+                index.postings.entry(token).or_default().push(Posting {
+                    doc: doc_idx,
+                    title: count,
+                    body: 0,
+                });
             }
             for (token, count) in body_map {
                 match index.postings.entry(token) {
                     std::collections::hash_map::Entry::Occupied(mut e) => {
-                        if let Some(p) = e.get_mut().iter_mut().find(|p| p.doc == doc_idx) {
+                        // 文档按 doc_idx 严格递增写入，当前文档若在标题中出现过必位于队尾（O(1)）
+                        if let Some(p) = e.get_mut().last_mut().filter(|p| p.doc == doc_idx) {
                             p.body = count;
                         } else {
-                            e.into_mut().push(Posting { doc: doc_idx, title: 0, body: count });
+                            e.into_mut().push(Posting {
+                                doc: doc_idx,
+                                title: 0,
+                                body: count,
+                            });
                         }
                     }
                     std::collections::hash_map::Entry::Vacant(e) => {
-                        e.insert(vec![Posting { doc: doc_idx, title: 0, body: count }]);
+                        e.insert(vec![Posting {
+                            doc: doc_idx,
+                            title: 0,
+                            body: count,
+                        }]);
                     }
                 }
             }
-            index.docs.push(IndexedDoc { href: doc.href, title: doc.title, body: doc.body });
+            index.docs.push(IndexedDoc {
+                href: doc.href,
+                title: doc.title,
+                body: doc.body,
+            });
         }
         index
     }
@@ -200,21 +214,36 @@ impl FulltextIndex {
             }
         }
         let mut scores: HashMap<usize, u32> = HashMap::new();
+        // 记录本次查询已计分过的词元键，避免重叠拉丁前缀（如 "con config"）重复累加同一词元
+        let mut scored_keys: HashSet<&str> = HashSet::new();
         for q in unique {
             // 精确命中
-            if let Some(list) = self.postings.get(q.as_str()) {
-                for p in list {
-                    *scores.entry(p.doc).or_insert(0) +=
-                        p.title * TITLE_WEIGHT + p.body * BODY_WEIGHT;
+            if let Some((key, list)) = self.postings.get_key_value(q.as_str()) {
+                if scored_keys.insert(key.as_str()) {
+                    for p in list {
+                        let delta = p
+                            .title
+                            .saturating_mul(TITLE_WEIGHT)
+                            .saturating_add(p.body.saturating_mul(BODY_WEIGHT));
+                        let entry = scores.entry(p.doc).or_insert(0);
+                        *entry = entry.saturating_add(delta);
+                    }
                 }
             }
-            // 拉丁前缀扩展（精确命中过的词元不再重复加分）
+            // 拉丁前缀扩展
             if is_latin_token(q) {
                 for (token, list) in self.postings.iter() {
-                    if token.len() > q.len() && token.starts_with(q.as_str()) {
+                    if token.len() > q.len()
+                        && token.starts_with(q.as_str())
+                        && scored_keys.insert(token.as_str())
+                    {
                         for p in list {
-                            *scores.entry(p.doc).or_insert(0) +=
-                                p.title * TITLE_WEIGHT + p.body * BODY_WEIGHT;
+                            let delta = p
+                                .title
+                                .saturating_mul(TITLE_WEIGHT)
+                                .saturating_add(p.body.saturating_mul(BODY_WEIGHT));
+                            let entry = scores.entry(p.doc).or_insert(0);
+                            *entry = entry.saturating_add(delta);
                         }
                     }
                 }
@@ -228,7 +257,7 @@ impl FulltextIndex {
         });
         ranked
             .into_iter()
-            .take(limit.min(MAX_LIMIT).max(1))
+            .take(limit.clamp(1, MAX_LIMIT))
             .map(|(doc_idx, score)| {
                 let (snippet, highlights) = make_snippet(self, doc_idx, &query_tokens);
                 FulltextHit {
@@ -259,9 +288,11 @@ fn make_snippet(
         let end = SNIPPET_RADIUS.min(body_chars.len());
         return (body_chars[..end].iter().collect(), Vec::new());
     }
-    let first_start = spans[0].0;
+    let first_start = spans[0].0.min(body_chars.len());
     let win_start = first_start.saturating_sub(SNIPPET_RADIUS);
-    let win_end = (first_start + SNIPPET_RADIUS).min(body_chars.len());
+    let win_end = first_start
+        .saturating_add(SNIPPET_RADIUS)
+        .min(body_chars.len());
     let snippet: String = body_chars[win_start..win_end].iter().collect();
     let mut highlights = Vec::new();
     for (s, e) in spans {
@@ -288,8 +319,11 @@ thread_local! {
     static FULLTEXT_INDEX: RefCell<FulltextIndex> = RefCell::new(FulltextIndex::default());
 }
 
-/// 建（重建）全文索引：替换常驻索引，返回收录文档数。
+/// 建（重建）全文索引：先释放旧索引再构建新索引，避免 WASM 线性内存出现 2× 峰值膨胀。
 pub fn fulltext_index_build(docs: Vec<FulltextDoc>) -> u32 {
+    FULLTEXT_INDEX.with(|cell| {
+        *cell.borrow_mut() = FulltextIndex::default();
+    });
     let index = FulltextIndex::build(docs);
     let count = index.doc_count();
     FULLTEXT_INDEX.with(|cell| {
@@ -303,21 +337,15 @@ pub fn fulltext_search(query: &str, limit: usize) -> Vec<FulltextHit> {
     FULLTEXT_INDEX.with(|cell| cell.borrow().search(query, limit))
 }
 
-/// 当前常驻索引的文档数（供 JS 侧状态展示与测试）。
+#[cfg(test)]
+/// 当前常驻索引的文档数（测试用）。
 pub fn fulltext_doc_count() -> u32 {
     FULLTEXT_INDEX.with(|cell| cell.borrow().doc_count())
 }
 
-pub fn default_limit() -> usize {
-    DEFAULT_LIMIT
-}
-
 #[cfg(test)]
 mod tests {
-    use super::{
-        fulltext_doc_count, fulltext_index_build, fulltext_search, tokenize, FulltextDoc,
-        DEFAULT_LIMIT,
-    };
+    use super::{fulltext_doc_count, fulltext_index_build, fulltext_search, tokenize, FulltextDoc};
 
     fn docs() -> Vec<FulltextDoc> {
         vec![
@@ -345,7 +373,10 @@ mod tests {
 
     #[test]
     fn tokenizes_mixed_cjk_latin() {
-        assert_eq!(tokenize("全文检索 config"), vec!["全", "文", "检", "索", "config"]);
+        assert_eq!(
+            tokenize("全文检索 config"),
+            vec!["全", "文", "检", "索", "config"]
+        );
         assert_eq!(tokenize("Hello, World!"), vec!["hello", "world"]);
         assert_eq!(tokenize("a😀b"), vec!["a", "b"]);
         assert!(tokenize("  ，！ ").is_empty());
@@ -419,7 +450,39 @@ mod tests {
         assert!(hits.len() <= 1);
         let many = fulltext_search("e", 1);
         assert!(many.len() <= 1);
-        assert_eq!(DEFAULT_LIMIT, 20);
+    }
+
+    #[test]
+    fn unicode_expanding_lowercase_does_not_panic_or_drift_highlights() {
+        // U+0130 (İ) 转小写会展开为 2 个 char；大量出现后仍不得触发切片 panic 或高亮偏移
+        let body = format!("{} target", "İ".repeat(80));
+        fulltext_index_build(vec![FulltextDoc {
+            href: "file:///istanbul.md".into(),
+            title: "t".into(),
+            body,
+        }]);
+        let hits = fulltext_search("target", 10);
+        assert_eq!(hits.len(), 1);
+        let chars: Vec<char> = hits[0].snippet.chars().collect();
+        assert_eq!(hits[0].highlights.len(), 1);
+        let (s, e) = hits[0].highlights[0];
+        let marked: String = chars[s..e].iter().collect();
+        assert_eq!(marked, "target");
+    }
+
+    #[test]
+    fn cjk_punctuation_and_ideographic_space_are_not_indexed() {
+        assert!(tokenize("　。、「」《》【】").is_empty());
+        assert_eq!(tokenize("配置。"), vec!["配", "置"]);
+    }
+
+    #[test]
+    fn overlapping_latin_prefixes_do_not_double_score() {
+        build();
+        let single = fulltext_search("con", 10);
+        let overlap = fulltext_search("con config", 10);
+        assert_eq!(single[0].href, overlap[0].href);
+        assert_eq!(single[0].score, overlap[0].score);
     }
 
     #[test]
@@ -434,8 +497,16 @@ mod tests {
     #[test]
     fn deterministic_tiebreak_by_href() {
         fulltext_index_build(vec![
-            FulltextDoc { href: "file:///b.md".into(), title: "t".into(), body: "相同".into() },
-            FulltextDoc { href: "file:///a.md".into(), title: "t".into(), body: "相同".into() },
+            FulltextDoc {
+                href: "file:///b.md".into(),
+                title: "t".into(),
+                body: "相同".into(),
+            },
+            FulltextDoc {
+                href: "file:///a.md".into(),
+                title: "t".into(),
+                body: "相同".into(),
+            },
         ]);
         let hits = fulltext_search("相同", 10);
         assert_eq!(hits.len(), 2);

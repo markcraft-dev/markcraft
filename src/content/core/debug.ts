@@ -21,6 +21,7 @@ import {
   SEEN_TOUR_KEY,
   SEEN_SAVE_NUDGE_KEY
 } from './onboarding'
+import { resetScrollMemoryAndSuppressSaves } from './scroll-memory'
 
 /** The 2 onboarding `seen` flags cleared by the 'tour' scope. */
 export const TOUR_SEEN_KEYS: readonly string[] = [
@@ -176,6 +177,8 @@ export async function clearMarkcraftState(scope: ClearScope): Promise<{ removed:
     removed += removeWebKeys(getLocalStore(), [...TOUR_SEEN_KEYS])
     return { removed }
   }
+  // 先清空内存滚动缓存并禁止 pagehide 回写，防止 reload 前把刚清空的滚动位置重新写回存储
+  resetScrollMemoryAndSuppressSaves()
   const snapshot = await enumerateMarkcraftState()
   removed += await removeChromeKeys(snapshot.chromeKeys)
   removed += removeWebKeys(getLocalStore(), snapshot.localKeys)

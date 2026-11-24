@@ -13,8 +13,16 @@ const STORE_HANDLES = 'handles'
 
 // In-memory session cache for instant access
 const sessionHandleCache = new Map<string, FileSystemFileHandle>()
-let sessionDirectoryHandle: FileSystemDirectoryHandle | null = null
-let sessionDirectoryKey = ''
+const sessionDirectoryCache = new Map<string, FileSystemDirectoryHandle>()
+
+function normalizeFileKey(url: string): string {
+  return url.split('#')[0].split('?')[0]
+}
+
+function normalizeDirKey(url: string): string {
+  const clean = url.split('#')[0].split('?')[0]
+  return clean.endsWith('/') ? clean : `${clean}/`
+}
 
 interface StoredDirectory {
   url: string
@@ -22,7 +30,7 @@ interface StoredDirectory {
 }
 
 // 连接懒加载单例：避免每次操作各开一条连接堆积依赖 GC；
-// 版本变更（onversionchange）时主动关闭并在下次调用时重开
+// 版本变更（onversionchange）或意外关闭（onclose）时重置并在下次调用时重开
 let dbPromise: Promise<IDBDatabase> | null = null
 
 function openDB(): Promise<IDBDatabase> {
@@ -39,6 +47,9 @@ function openDB(): Promise<IDBDatabase> {
       const db = request.result
       db.onversionchange = () => {
         db.close()
+        dbPromise = null
+      }
+      db.onclose = () => {
         dbPromise = null
       }
       resolve(db)
@@ -58,35 +69,42 @@ function requestToPromise<T>(request: IDBRequest<T>): Promise<T> {
   })
 }
 
+function waitTx(tx: IDBTransaction): Promise<void> {
+  return new Promise((resolve, reject) => {
+    tx.oncomplete = () => resolve()
+    tx.onerror = () => reject(tx.error)
+    tx.onabort = () => reject(tx.error || new Error('IndexedDB transaction aborted'))
+  })
+}
+
 export async function storeFileHandle(key: string, handle: FileSystemFileHandle): Promise<void> {
-  sessionHandleCache.set(key, handle)
+  const cleanKey = normalizeFileKey(key)
+  sessionHandleCache.set(cleanKey, handle)
   try {
     const db = await openDB()
     const tx = db.transaction(STORE_HANDLES, 'readwrite')
-    tx.objectStore(STORE_HANDLES).put(handle, key)
-    await new Promise((resolve, reject) => {
-      tx.oncomplete = resolve
-      tx.onerror = reject
-    })
+    tx.objectStore(STORE_HANDLES).put(handle, cleanKey)
+    await waitTx(tx)
   } catch (err) {
     console.warn('Failed to store handle in IndexedDB:', err)
   }
 }
 
 export async function retrieveFileHandle(key: string): Promise<FileSystemFileHandle | null> {
-  if (sessionHandleCache.has(key)) {
-    return sessionHandleCache.get(key)!
+  const cleanKey = normalizeFileKey(key)
+  if (sessionHandleCache.has(cleanKey)) {
+    return sessionHandleCache.get(cleanKey)!
   }
   try {
     const db = await openDB()
     const tx = db.transaction(STORE_HANDLES, 'readonly')
-    const request = tx.objectStore(STORE_HANDLES).get(key)
+    const request = tx.objectStore(STORE_HANDLES).get(cleanKey)
     const handle = await new Promise<FileSystemFileHandle | null>((resolve, reject) => {
       request.onsuccess = () => resolve(request.result || null)
       request.onerror = () => reject(request.error)
     })
     if (handle) {
-      sessionHandleCache.set(key, handle)
+      sessionHandleCache.set(cleanKey, handle)
     }
     return handle
   } catch (err) {
@@ -96,47 +114,21 @@ export async function retrieveFileHandle(key: string): Promise<FileSystemFileHan
 }
 
 export async function storeDirectoryHandle(key: string, handle: FileSystemDirectoryHandle): Promise<void> {
-  sessionDirectoryKey = key
-  sessionDirectoryHandle = handle
+  const cleanKey = normalizeDirKey(key)
+  sessionDirectoryCache.set(cleanKey, handle)
   try {
     const db = await openDB()
     const tx = db.transaction(STORE_HANDLES, 'readwrite')
-    tx.objectStore(STORE_HANDLES).put(handle, `dir:${key}`)
-    await new Promise((resolve, reject) => {
-      tx.oncomplete = resolve
-      tx.onerror = reject
-    })
+    tx.objectStore(STORE_HANDLES).put(handle, `dir:${cleanKey}`)
+    await waitTx(tx)
   } catch (err) {
     console.warn('Failed to store dir handle:', err)
   }
 }
 
-export async function retrieveDirectoryHandle(key: string): Promise<FileSystemDirectoryHandle | null> {
-  if (sessionDirectoryKey === key && sessionDirectoryHandle) {
-    return sessionDirectoryHandle
-  }
-  try {
-    const db = await openDB()
-    const tx = db.transaction(STORE_HANDLES, 'readonly')
-    const request = tx.objectStore(STORE_HANDLES).get(`dir:${key}`)
-    const handle = await new Promise<FileSystemDirectoryHandle | null>((resolve, reject) => {
-      request.onsuccess = () => resolve(request.result || null)
-      request.onerror = () => reject(request.error)
-    })
-    if (handle) {
-      sessionDirectoryKey = key
-      sessionDirectoryHandle = handle
-    }
-    return handle
-  } catch (err) {
-    console.warn('Failed to retrieve dir handle:', err)
-    return null
-  }
-}
-
-/** 读取全部已授权目录（IndexedDB 优先，不可用时退回会话缓存）。 */
+/** 读取全部已授权目录（合并 IndexedDB 与当前会话缓存，按规范化目录 URL 去重）。 */
 async function listStoredDirectories(): Promise<StoredDirectory[]> {
-  const entries: StoredDirectory[] = []
+  const merged = new Map<string, FileSystemDirectoryHandle>()
   try {
     const db = await openDB()
     const tx = db.transaction(STORE_HANDLES, 'readonly')
@@ -146,19 +138,21 @@ async function listStoredDirectories(): Promise<StoredDirectory[]> {
       requestToPromise(store.getAll())
     ])
     keys.forEach((key, idx) => {
-      const url = String(key).slice('dir:'.length)
+      const rawKey = String(key)
       const handle = values[idx] as FileSystemDirectoryHandle | undefined
-      if (String(key).startsWith('dir:') && url && handle) {
-        entries.push({ url, handle })
+      if (rawKey.startsWith('dir:') && handle) {
+        const url = normalizeDirKey(rawKey.slice('dir:'.length))
+        if (url) merged.set(url, handle)
       }
     })
   } catch (err) {
     console.warn('Failed to list directory handles:', err)
   }
-  if (entries.length === 0 && sessionDirectoryKey && sessionDirectoryHandle) {
-    entries.push({ url: sessionDirectoryKey, handle: sessionDirectoryHandle })
+  // 会话缓存优先合并（即使 IndexedDB 不可用或刚授权的写入失败，新句柄依然可用）
+  for (const [url, handle] of sessionDirectoryCache.entries()) {
+    merged.set(url, handle)
   }
-  return entries
+  return Array.from(merged.entries()).map(([url, handle]) => ({ url, handle }))
 }
 
 /** 永不抛出的 decodeURIComponent：畸形 % 序列时回退原文，避免调用方静默跳过保存。 */
@@ -237,6 +231,13 @@ export async function trySilentSaveViaDirectory(fileUrl: string, content: string
 
   for (const entry of candidates) {
     try {
+      // 跨会话重启后 IndexedDB 中持久化的目录句柄权限为 'prompt'，必须先校验/申请权限再下钻
+      let perm = await (entry.handle as any).queryPermission?.({ mode: 'readwrite' })
+      if (perm !== 'granted') {
+        perm = await (entry.handle as any).requestPermission?.({ mode: 'readwrite' })
+      }
+      if (perm !== 'granted') continue
+
       let current: FileSystemDirectoryHandle = entry.handle
       const rest = dirUrl.slice(entry.url.length)
       for (const segment of rest.split('/').filter(Boolean)) {

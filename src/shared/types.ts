@@ -47,29 +47,3 @@ export interface UserSettings {
   mdPluginOptions: Record<string, any>
   charsetCompat?: boolean
 }
-
-export interface AppState {
-  isLocal: boolean
-  isDir: boolean
-  currentSideType: 'folder' | 'outline'
-  pageTheme: PageTheme
-  sideCollapsed: boolean
-  sideExpanded: boolean
-  sideHover: boolean
-  headElements: HTMLElement[]
-  sideFolder: {
-    tree: TreeNodeItem[]
-    fileURL: string
-    baseFileURL: string
-  }
-  sideOutline: {
-    tree: OutlineItem[]
-    list: OutlineItem[]
-  }
-  loading: boolean
-  reloading: boolean
-  aboutVisible: boolean
-  textSize: string
-  language: string
-  mode: string
-}

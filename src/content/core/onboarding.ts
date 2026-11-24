@@ -48,24 +48,33 @@ function writeMirror(key: string): void {
   }
 }
 
-/** Synchronous first-paint check (localStorage mirror). */
-export function hasSeenFlagSync(key: string): boolean {
-  return readMirror(key)
+function clearMirror(key: string): void {
+  try {
+    window.localStorage.removeItem(key)
+  } catch {
+    // Ignore storage restriction
+  }
 }
 
-/** Authoritative check (chrome.storage.local, falls back to the mirror). */
+/**
+ * Authoritative check: chrome.storage.local is the source of truth (so clearing
+ * flags from another origin / debug reset takes effect everywhere); falls back
+ * to the localStorage mirror only when chrome.storage is unavailable.
+ */
 export async function hasSeenFlag(key: string): Promise<boolean> {
-  if (readMirror(key)) return true
   try {
     const area = globalThis.chrome?.storage?.local
-    if (!area) return false
-    const data = await area.get(key)
-    const seen = (data as Record<string, unknown>)[key] === true
-    if (seen) writeMirror(key)
-    return seen
+    if (area) {
+      const data = await area.get(key)
+      const seen = (data as Record<string, unknown>)[key] === true
+      if (seen) writeMirror(key)
+      else clearMirror(key)
+      return seen
+    }
   } catch {
-    return false
+    // Fall through to localStorage mirror when chrome.storage is unavailable
   }
+  return readMirror(key)
 }
 
 /** Persist a `seen` flag in both stores; never throws. */

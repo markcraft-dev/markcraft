@@ -9,6 +9,7 @@
 #     本脚本会自动计算）；也可以用 --id 显式指定 chrome://extensions 中显示的 ID。
 #   - 执行后需在 chrome://extensions 中重新加载 MarkCraft 扩展。
 set -euo pipefail
+CDPATH=''
 
 HOST_NAME="com.markcraft.filewriter"
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
@@ -16,11 +17,37 @@ CRATE_DIR="$SCRIPT_DIR/markcraft-file-writer"
 EXT_DIR_ARG=""
 EXT_ID_ARG=""
 
+usage() {
+  echo "用法: $0 [扩展目录] [--id <extension_id>]"
+}
+
 while [[ $# -gt 0 ]]; do
   case "$1" in
+    -h|--help)
+      usage
+      exit 0
+      ;;
     --id)
+      if [[ $# -lt 2 || -z "$2" ]]; then
+        echo "错误: --id 缺少扩展 ID 参数" >&2
+        usage >&2
+        exit 1
+      fi
       EXT_ID_ARG="$2"
       shift 2
+      ;;
+    --id=*)
+      EXT_ID_ARG="${1#--id=}"
+      if [[ -z "$EXT_ID_ARG" ]]; then
+        echo "错误: --id= 缺少扩展 ID 参数" >&2
+        exit 1
+      fi
+      shift
+      ;;
+    -*)
+      echo "未知参数: $1" >&2
+      usage >&2
+      exit 1
       ;;
     *)
       EXT_DIR_ARG="$1"
@@ -29,9 +56,24 @@ while [[ $# -gt 0 ]]; do
   esac
 done
 
+# 先校验扩展目录与扩展 ID，避免构建并覆盖本机二进制后才因参数错误失败
+if [[ -n "$EXT_ID_ARG" ]]; then
+  EXT_ID="$EXT_ID_ARG"
+else
+  EXT_DIR="${EXT_DIR_ARG:-$SCRIPT_DIR/../dist}"
+  [[ -d "$EXT_DIR" ]] || { echo "扩展目录不存在: $EXT_DIR" >&2; exit 1; }
+  REAL_EXT_DIR="$(cd "$EXT_DIR" && pwd -P)"
+  # 未打包扩展的 ID = 扩展目录绝对路径的 SHA-256 前 32 位（0-9a-f 映射为 a-p）
+  EXT_ID="$(printf '%s' "$REAL_EXT_DIR" | { shasum -a 256 2>/dev/null || sha256sum; } | awk '{print substr($1,1,32)}' | LC_ALL=C tr '0-9a-f' 'a-p')"
+  echo "==> 扩展目录: $REAL_EXT_DIR"
+fi
+[[ "$EXT_ID" =~ ^[a-p]{32}$ ]] || { echo "扩展 ID 格式异常: $EXT_ID" >&2; exit 1; }
+echo "==> 扩展 ID: $EXT_ID"
+
 echo "==> 构建本机宿主 (cargo build --release)"
 cargo build --release --manifest-path "$CRATE_DIR/Cargo.toml"
-BIN="$CRATE_DIR/target/release/markcraft-file-writer"
+TARGET_BASE="${CARGO_TARGET_DIR:-$CRATE_DIR/target}"
+BIN="$TARGET_BASE/release/markcraft-file-writer"
 [[ -x "$BIN" ]] || { echo "构建产物不存在: $BIN" >&2; exit 1; }
 
 # 将宿主二进制安装到专用目录（清单不再直接指向仓库内的 target/ 构建产物，
@@ -45,18 +87,6 @@ BIN="$INSTALL_BIN"
 # JSON 字符串转义：路径含 " 或 \ 时仍能产出合法清单
 BIN_JSON="${BIN//\\/\\\\}"
 BIN_JSON="${BIN_JSON//\"/\\\"}"
-
-if [[ -n "$EXT_ID_ARG" ]]; then
-  EXT_ID="$EXT_ID_ARG"
-else
-  EXT_DIR="${EXT_DIR_ARG:-$SCRIPT_DIR/../dist}"
-  REAL_EXT_DIR="$(cd "$EXT_DIR" && pwd -P)"
-  # 未打包扩展的 ID = 扩展目录绝对路径的 SHA-256 前 32 位（0-9a-f 映射为 a-p）
-  EXT_ID="$(printf '%s' "$REAL_EXT_DIR" | { shasum -a 256 2>/dev/null || sha256sum; } | awk '{print substr($1,1,32)}' | tr '0-9a-f' 'a-p')"
-  echo "==> 扩展目录: $REAL_EXT_DIR"
-fi
-[[ "$EXT_ID" =~ ^[a-p]{32}$ ]] || { echo "扩展 ID 格式异常: $EXT_ID" >&2; exit 1; }
-echo "==> 扩展 ID: $EXT_ID"
 
 case "$(uname -s)" in
   Darwin)
@@ -79,10 +109,10 @@ case "$(uname -s)" in
     exit 1
     ;;
 esac
-# 只向已存在的浏览器目录写入清单；三个目录都不存在时回退写主 Chrome 目录
+# 检查浏览器用户数据父目录是否存在（全新 Chromium / Chrome for Testing 尚未创建 NativeMessagingHosts 子目录）
 EXISTING_DIRS=()
 for MANIFEST_DIR in "${MANIFEST_DIRS[@]}"; do
-  [[ -d "$MANIFEST_DIR" ]] && EXISTING_DIRS+=("$MANIFEST_DIR")
+  [[ -d "$(dirname "$MANIFEST_DIR")" ]] && EXISTING_DIRS+=("$MANIFEST_DIR")
 done
 if [[ ${#EXISTING_DIRS[@]} -eq 0 ]]; then
   EXISTING_DIRS=("${MANIFEST_DIRS[0]}")

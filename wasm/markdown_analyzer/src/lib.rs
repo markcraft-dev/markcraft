@@ -19,7 +19,11 @@ use crate::outline::{HeadingInput, OutlineResult};
 use crate::palette::{PaletteFileNode, PaletteHeading, PaletteResult};
 
 fn to_value<T: serde::Serialize>(value: &T) -> Result<JsValue, JsValue> {
-    serde_wasm_bindgen::to_value(value).map_err(|e| JsValue::from_str(&e.to_string()))
+    // 将 Option::None 序列化为 JS null（而非 undefined），与 TypeScript 的 `number | null` 契约一致
+    let serializer = serde_wasm_bindgen::Serializer::new().serialize_missing_as_null(true);
+    value
+        .serialize(&serializer)
+        .map_err(|e| JsValue::from_str(&e.to_string()))
 }
 
 /// 解析目录页面的 addRow 调用，保持网络与 DOM 逻辑在 JavaScript 层。
@@ -60,7 +64,8 @@ pub fn build_outline(headings: JsValue, max_level: i32) -> Result<JsValue, JsVal
 pub fn search_palette(files: JsValue, headings: JsValue, query: &str) -> Result<JsValue, JsValue> {
     let parsed_files: Vec<PaletteFileNode> = serde_wasm_bindgen::from_value(files)?;
     let parsed_headings: Vec<PaletteHeading> = serde_wasm_bindgen::from_value(headings)?;
-    let results: Vec<PaletteResult> = palette::search_palette(&parsed_files, &parsed_headings, query);
+    let results: Vec<PaletteResult> =
+        palette::search_palette(&parsed_files, &parsed_headings, query);
     to_value(&results)
 }
 
@@ -88,8 +93,9 @@ pub fn fulltext_index_build(docs: JsValue) -> Result<u32, JsValue> {
 }
 
 /// 全文检索：返回 ranked hits `[{href, title, snippet, highlights, score}]`。
-/// 注意：wasm-bindgen 将 i64 映射为 BigInt，limit 用 u32 以便 JS 直接传 number。
+/// 注意：使用 i32 接收 limit，避免 JS 传入负数时经 ToUint32 回绕成超大值。
 #[wasm_bindgen]
-pub fn fulltext_search(query: &str, limit: u32) -> Result<JsValue, JsValue> {
-    to_value(&fulltext::fulltext_search(query, limit as usize))
+pub fn fulltext_search(query: &str, limit: i32) -> Result<JsValue, JsValue> {
+    let safe_limit = limit.max(1) as usize;
+    to_value(&fulltext::fulltext_search(query, safe_limit))
 }

@@ -6,12 +6,16 @@ import type { UserSettings } from './types'
 export function normalizeSettings(raw: any): UserSettings {
   const merged = { ...DEFAULT_SETTINGS, ...(raw || {}) }
 
-  // Guarantee mdPlugins is always a valid Array
-  if (!Array.isArray(merged.mdPlugins)) {
+  // 区分“未配置（undefined/null → 走默认插件）”与“用户显式清空（[] → 全部关闭）”
+  if (raw?.mdPlugins === undefined || raw?.mdPlugins === null) {
+    merged.mdPlugins = [...DEFAULT_SETTINGS.mdPlugins]
+  } else if (!Array.isArray(merged.mdPlugins)) {
     if (typeof merged.mdPlugins === 'string') {
       try {
         const parsed = JSON.parse(merged.mdPlugins)
-        merged.mdPlugins = Array.isArray(parsed) ? parsed : merged.mdPlugins.split(',').map((s: string) => s.trim()).filter(Boolean)
+        merged.mdPlugins = Array.isArray(parsed)
+          ? parsed
+          : merged.mdPlugins.split(',').map((s: string) => s.trim()).filter(Boolean)
       } catch {
         merged.mdPlugins = merged.mdPlugins.split(',').map((s: string) => s.trim()).filter(Boolean)
       }
@@ -20,17 +24,27 @@ export function normalizeSettings(raw: any): UserSettings {
     }
   }
 
-  if (!Array.isArray(merged.mdPlugins) || merged.mdPlugins.length === 0) {
-    merged.mdPlugins = [...DEFAULT_SETTINGS.mdPlugins]
-  }
-
   return merged
 }
 
 function createStorage() {
   const settings = ref<UserSettings>({ ...DEFAULT_SETTINGS } as UserSettings)
+  let syncBound = false
+
+  const bindCrossContextSync = () => {
+    if (syncBound) return
+    if (typeof chrome !== 'undefined' && chrome.storage?.onChanged) {
+      syncBound = true
+      chrome.storage.onChanged.addListener((changes, areaName) => {
+        if (areaName === 'local' && changes.settings?.newValue) {
+          settings.value = normalizeSettings(changes.settings.newValue)
+        }
+      })
+    }
+  }
 
   const loadSettings = async () => {
+    bindCrossContextSync()
     if (typeof chrome !== 'undefined' && chrome.storage?.local) {
       try {
         const data = await chrome.storage.local.get('settings')
@@ -45,6 +59,7 @@ function createStorage() {
   }
 
   const saveSettings = async (newVal: Partial<UserSettings>) => {
+    bindCrossContextSync()
     const next = normalizeSettings({ ...settings.value, ...newVal })
     settings.value = next
     if (typeof chrome !== 'undefined' && chrome.storage?.local) {

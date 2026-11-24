@@ -2,7 +2,18 @@ import type { TreeNodeItem } from '@/shared/types'
 import { loadAnalyzer } from './wasm_analyzer'
 import { parseDirectory, type ParsedDirectoryItem } from './wasm_directory'
 
-const MD_EXTENSIONS = ['.md', '.mkd', '.markdown', '.txt', '.mdx', '.mdc']
+const MD_EXTENSIONS = ['.md', '.mkd', '.markdown', '.mdx', '.mdc']
+const SKIPPED_SCAN_DIRS = new Set(['node_modules', 'target', 'dist', 'build', 'vendor', '__pycache__', '.git'])
+const SCAN_CONCURRENCY = 4
+
+function stripQueryHash(url: string): string {
+  return url.split('#')[0].split('?')[0]
+}
+
+function normalizeDirUrl(url: string): string {
+  const clean = stripQueryHash(url)
+  return clean.endsWith('/') ? clean : `${clean}/`
+}
 
 // 同一目录在筛选、展开和返回上级导航时可能被重复读取；缓存本次页面会话内的响应，避免重复网络往返。
 const DIRECTORY_CACHE_TTL_MS = 30_000
@@ -108,13 +119,15 @@ function fetchDirectoryHtml(url: string): Promise<string> {
   })()
   directoryHtmlCache.set(normalizedUrl, { expiresAt: Date.now() + DIRECTORY_CACHE_TTL_MS, request })
   request.then((html) => {
-    if (!html) directoryHtmlCache.delete(normalizedUrl)
+    if (!html && directoryHtmlCache.get(normalizedUrl)?.request === request) {
+      directoryHtmlCache.delete(normalizedUrl)
+    }
   })
   return request
 }
 
 export function getParentFolderURL(currentUrl?: string): string {
-  const target = currentUrl || window.location.href
+  const target = stripQueryHash(currentUrl || window.location.href)
   if (target.endsWith('/')) {
     return target
   }
@@ -127,11 +140,12 @@ export function getParentFolderURL(currentUrl?: string): string {
  */
 export function getAncestorFolderURLs(rootUrl: string, targetFileUrl: string): string[] {
   const ancestors: string[] = []
-  // 前缀判断使用补齐尾斜杠后的根 URL，避免 /root 误匹配 /root2 下的文件
-  const root = rootUrl.endsWith('/') ? rootUrl : `${rootUrl}/`
-  if (!targetFileUrl.startsWith(root)) return ancestors
+  // 先剥离 ?query / #hash 再按尾斜杠规范化根 URL，避免锚点含 '/' 或 /root 误匹配 /root2
+  const root = normalizeDirUrl(rootUrl)
+  const cleanTarget = stripQueryHash(targetFileUrl)
+  if (!cleanTarget.startsWith(root)) return ancestors
 
-  const relative = targetFileUrl.substring(root.length)
+  const relative = cleanTarget.substring(root.length)
   const segments = relative.split('/').filter(Boolean)
   // Remove last segment (filename)
   segments.pop()
@@ -184,12 +198,42 @@ async function parseDirectoryItems(html: string): Promise<ParsedDirectoryItem[]>
   })
 }
 
+function extractFolderNameFromUrl(folderUrl: string): string {
+  const trimmed = folderUrl.replace(/\/+$/, '')
+  const last = trimmed.slice(trimmed.lastIndexOf('/') + 1)
+  try {
+    return decodeURIComponent(last).toLowerCase()
+  } catch {
+    return last.toLowerCase()
+  }
+}
+
+/** 受控并发 + 命中即早停地检查子目录列表，避免在 node_modules/target 等巨型目录引发 SW 请求风暴。 */
+async function anySubfolderHasMarkdown(subfolders: string[], depth: number): Promise<boolean> {
+  const filtered = subfolders.filter((u) => !SKIPPED_SCAN_DIRS.has(extractFolderNameFromUrl(u)))
+  if (filtered.length === 0) return false
+  let found = false
+  let cursor = 0
+  const workers = new Array(Math.min(SCAN_CONCURRENCY, filtered.length)).fill(0).map(async () => {
+    while (!found && cursor < filtered.length) {
+      const idx = cursor
+      cursor += 1
+      if (await hasMarkdownContent(filtered[idx], depth + 1)) {
+        found = true
+      }
+    }
+  })
+  await Promise.all(workers)
+  return found
+}
+
 /**
  * Check if a folder directly or indirectly contains Markdown files
  */
 async function hasMarkdownContent(folderUrl: string, depth = 0): Promise<boolean> {
   if (depth > 2) return true // safeguard max depth
-  const url = folderUrl.endsWith('/') ? folderUrl : `${folderUrl}/`
+  const url = normalizeDirUrl(folderUrl)
+  if (SKIPPED_SCAN_DIRS.has(extractFolderNameFromUrl(url))) return false
 
   try {
     const html = await fetchDirectoryHtml(url)
@@ -204,10 +248,8 @@ async function hasMarkdownContent(folderUrl: string, depth = 0): Promise<boolean
           | null
         if (scan && typeof scan.has_markdown === 'boolean' && Array.isArray(scan.subfolders)) {
           if (scan.has_markdown) return true
-          const subfolders = scan.subfolders
-          if (subfolders.length > 0) {
-            const results = await Promise.all(subfolders.map((sub) => hasMarkdownContent(sub, depth + 1)))
-            return results.some(Boolean)
+          if (scan.subfolders.length > 0) {
+            return await anySubfolderHasMarkdown(scan.subfolders, depth)
           }
           return false
         }
@@ -220,6 +262,7 @@ async function hasMarkdownContent(folderUrl: string, depth = 0): Promise<boolean
 
     for (const item of await parseDirectory(html)) {
       const name = item.name
+      if (name.startsWith('.')) continue
       const isFolder = item.is_folder
       const lowerName = (name || '').toLowerCase()
 
@@ -227,14 +270,13 @@ async function hasMarkdownContent(folderUrl: string, depth = 0): Promise<boolean
         return true
       }
 
-      if (isFolder && !name.startsWith('.')) {
+      if (isFolder) {
         subfolders.push(`${url}${item.path}`)
       }
     }
 
     if (subfolders.length > 0) {
-      const results = await Promise.all(subfolders.map((sub) => hasMarkdownContent(sub, depth + 1)))
-      return results.some(Boolean)
+      return await anySubfolderHasMarkdown(subfolders, depth)
     }
 
     return false
@@ -248,7 +290,7 @@ export async function fetchDirectory(
   expandedSet?: Set<string>,
   activeHref?: string
 ): Promise<TreeNodeItem[]> {
-  const url = dirUrl ? (dirUrl.endsWith('/') ? dirUrl : `${dirUrl}/`) : getParentFolderURL()
+  const url = dirUrl ? normalizeDirUrl(dirUrl) : getParentFolderURL()
   let html = ''
 
   try {
@@ -258,7 +300,10 @@ export async function fetchDirectory(
     return []
   }
 
-  if (!html && window.location.pathname.endsWith('/')) {
+  // 仅当请求的正是当前目录页自身时才回退读取 document.body.outerHTML，
+  // 防止子目录拉取失败时把根目录 HTML 错塞进子目录造成无限套娃
+  const currentPageClean = stripQueryHash(window.location.href)
+  if (!html && window.location.pathname.endsWith('/') && normalizeDirUrl(currentPageClean) === url) {
     html = document.body.outerHTML
   }
 
@@ -303,7 +348,7 @@ export async function fetchDirectory(
   )
 
   const validItems = checkedItems.filter(Boolean)
-  const currentHref = activeHref || window.location.href
+  const currentHref = stripQueryHash(activeHref || window.location.href)
   const nodes = mapToTreeNodes(validItems, currentHref)
 
   // Recursively expand nodes in expandedSet
@@ -323,6 +368,7 @@ export async function fetchDirectory(
 }
 
 export function mapToTreeNodes(items: any[], activeHref?: string): TreeNodeItem[] {
+  const cleanActive = activeHref ? stripQueryHash(activeHref) : ''
   return items.map((item, idx) => {
     const name = String(item.name).trim()
     const href = `${item.parentPath}${item.path}`
@@ -335,7 +381,7 @@ export function mapToTreeNodes(items: any[], activeHref?: string): TreeNodeItem[
       sizeUnit: item.sizeUnit,
       modifiedDate: item.timestamp,
       date: item.date,
-      active: activeHref ? href === activeHref : false,
+      active: cleanActive ? stripQueryHash(href) === cleanActive : false,
       expanded: false,
       leafExpandable: item.isFolder,
       isHiddenFile: name.startsWith('.'),

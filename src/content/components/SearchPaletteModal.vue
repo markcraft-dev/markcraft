@@ -2,7 +2,7 @@
   <transition name="modal-fade">
     <div
       v-if="visible"
-      class="fixed inset-0 z-50 flex items-start justify-center pt-12vh p-16px sm:p-24px bg-black/45 backdrop-blur-[6px] select-none"
+      class="print:hidden fixed inset-0 z-60 flex items-start justify-center pt-12vh p-16px sm:p-24px bg-black/45 backdrop-blur-[6px] select-none"
       @click.self="$emit('close')"
     >
       <!-- Wide-Screen Responsive Command Palette Card -->
@@ -10,10 +10,10 @@
         role="dialog"
         aria-modal="true"
         aria-label="快速搜索与指令"
-        class="search-palette w-full max-w-[min(90vw,760px)] bg-[--bg-page]/95 backdrop-blur-2xl text-[--text-primary] rounded-2xl shadow-2xl border border-[--border-color] flex flex-col overflow-hidden animate-in"
+        class="search-palette w-full max-w-[min(90vw,760px)] bg-[--bg-page] text-[--text-primary] rounded-2xl shadow-2xl border border-[--border-color] flex flex-col overflow-hidden"
       >
         <!-- Top Prominent Search Input Row -->
-        <div class="flex items-center px-18px py-14px border-b border-[--border-color] bg-[--bg-page]/90 gap-12px">
+        <div class="flex items-center px-18px py-14px border-b border-[--border-color] bg-[--bg-page] gap-12px">
           <div class="p-6px rounded-lg bg-[--primary-light] text-[--primary-color] flex-shrink-0">
             <SvgIcon name="search" class="w-4.5 h-4.5" />
           </div>
@@ -21,12 +21,10 @@
             ref="inputRef"
             v-model="query"
             type="text"
-            placeholder="搜索工程文件、文档章节或快捷指令..."
-            class="flex-1 text-15px font-medium bg-transparent border-0 outline-none text-[--text-primary] placeholder-[--text-muted]"
-            @keydown.down.prevent="moveSelection(1)"
-            @keydown.up.prevent="moveSelection(-1)"
-            @keydown.enter.prevent="selectCurrent"
-            @keydown.esc="$emit('close')"
+            placeholder="搜索文档、章节标题或快捷指令..."
+            class="flex-1 text-15px font-medium bg-transparent border-0 outline-none text-[--text-primary] placeholder-[--text-muted] select-text"
+            @compositionstart="isComposing = true"
+            @compositionend="isComposing = false"
           />
           <div class="flex items-center gap-6px">
             <span v-if="query" class="text-11px text-[--text-muted] font-mono mr-4px">
@@ -39,6 +37,7 @@
         <!-- Tab Switcher: 文件/章节 vs 全文检索 -->
         <div class="flex items-center gap-6px px-12px pt-8px" role="tablist" aria-label="搜索模式">
           <button
+            type="button"
             role="tab"
             :aria-selected="activeTab === 'files'"
             class="px-10px py-4px rounded-lg text-12px font-medium transition-colors cursor-pointer border-0 outline-none"
@@ -50,6 +49,7 @@
             文件 / 章节
           </button>
           <button
+            type="button"
             role="tab"
             :aria-selected="activeTab === 'content'"
             class="px-10px py-4px rounded-lg text-12px font-medium transition-colors cursor-pointer border-0 outline-none flex items-center gap-5px"
@@ -61,7 +61,7 @@
             全文
             <span
               v-if="activeTab === 'content' && fulltextHits.length > 0"
-              class="text-10px font-mono px-4px rounded-full bg-[--primary-color]/15"
+              class="ft-count-badge text-10px font-mono px-5px py-1px rounded-full"
             >{{ fulltextHits.length }}</span>
           </button>
           <span v-if="activeTab === 'content' && ftStatusText" class="ml-auto text-10px font-mono text-[--text-muted]">
@@ -70,20 +70,21 @@
         </div>
 
         <!-- Scrollable Search Results List -->
-        <div class="max-h-[min(58vh,520px)] overflow-y-auto p-10px flex flex-col gap-3px">
+        <div ref="listRef" class="max-h-[min(58vh,520px)] overflow-y-auto p-10px flex flex-col gap-3px">
           <!-- Files & Outline Section -->
           <div v-if="activeTab === 'files' && filteredItems.length > 0">
             <div class="px-12px py-6px text-11px font-semibold text-[--text-muted] uppercase tracking-wider flex items-center justify-between">
-              <span>{{ query ? '匹配结果' : '最近与推荐文件' }}</span>
-              <span class="text-10px font-normal opacity-70">支持 ↑ ↓ 导航，Enter 确认</span>
+              <span>{{ query ? '匹配结果' : '文档与章节' }}</span>
+              <span class="text-10px font-normal opacity-80">↑ ↓ 选择，Enter 确认</span>
             </div>
 
             <div
               v-for="(item, idx) in filteredItems"
               :key="item.id || item.href"
-              class="flex items-center justify-between px-12px py-9px rounded-xl cursor-pointer transition-all select-none group"
+              :data-palette-selected="selectedIndex === idx ? 'true' : undefined"
+              class="palette-row flex items-center justify-between px-12px py-9px rounded-xl cursor-pointer transition-colors select-none group"
               :class="selectedIndex === idx
-                ? 'bg-[--bg-hover] text-[--text-primary] font-medium shadow-xs ring-1 ring-[--primary-color]/40'
+                ? 'palette-row--active bg-[--bg-hover] text-[--text-primary] font-medium'
                 : 'text-[--text-secondary] hover:bg-[--bg-hover] hover:text-[--text-primary]'"
               @mouseenter="selectedIndex = idx"
               @click="handleItemClick(item)"
@@ -91,7 +92,7 @@
               <!-- File Name & Path Info -->
               <div class="flex items-center gap-10px min-w-0 flex-1 mr-14px">
                 <span class="p-5px rounded-lg bg-[--bg-subtle] border border-[--border-subtle] flex-shrink-0">
-                  <SvgIcon name="file-markdown" v-if="!item.isHeading" class="w-4 h-4 text-blue-500" />
+                  <SvgIcon name="file-markdown" v-if="!item.isHeading" class="w-4 h-4 text-[--primary-color]" />
                   <SvgIcon name="outline" v-else class="w-4 h-4 text-[--primary-color]" />
                 </span>
 
@@ -109,7 +110,7 @@
               <div class="flex items-center gap-6px flex-shrink-0">
                 <span
                   v-if="selectedIndex === idx"
-                  class="text-11px font-mono text-[--primary-color] px-8px py-3px rounded-md bg-[--primary-light] font-semibold flex items-center gap-4px border border-[--primary-color]/25 shadow-xs"
+                  class="palette-open-pill text-11px font-mono text-[--primary-color] px-8px py-3px rounded-md bg-[--primary-light] font-semibold flex items-center gap-4px"
                 >
                   ↵ 打开
                 </span>
@@ -119,39 +120,40 @@
 
           <!-- Empty State -->
           <div v-else-if="activeTab === 'files' && query" class="flex flex-col items-center justify-center p-36px text-center text-13px text-[--text-muted]">
-            <SvgIcon name="search" class="w-8 h-8 mb-8px opacity-20 text-[--text-muted]" />
-            <span>未找到与 “{{ query }}” 相关的 Markdown 文件或章节</span>
+            <SvgIcon name="search" class="w-8 h-8 mb-8px opacity-25 text-[--text-muted]" />
+            <span>未找到与 “{{ query }}” 相关的文档或章节</span>
           </div>
 
-          <!-- Full-text Section (R7: WASM 倒排索引，标题加权) -->
+          <!-- Full-text Section -->
           <div v-else-if="activeTab === 'content'">
             <div class="px-12px py-6px text-11px font-semibold text-[--text-muted] uppercase tracking-wider flex items-center justify-between">
               <span>全文匹配</span>
-              <span class="text-10px font-normal opacity-70">支持 ↑ ↓ 导航，Enter 确认</span>
+              <span class="text-10px font-normal opacity-80">↑ ↓ 选择，Enter 确认</span>
             </div>
 
             <div v-if="ftStatus.state === 'unsupported'" class="flex flex-col items-center justify-center p-36px text-center text-13px text-[--text-muted]">
-              <SvgIcon name="search" class="w-8 h-8 mb-8px opacity-20 text-[--text-muted]" />
-              <span>全文检索仅支持本地文件夹（file://）</span>
+              <SvgIcon name="search" class="w-8 h-8 mb-8px opacity-25 text-[--text-muted]" />
+              <span>全文检索仅支持本地文件夹</span>
             </div>
 
             <div v-else-if="ftStatus.state === 'indexing'" class="flex flex-col items-center justify-center p-36px text-center text-13px text-[--text-muted]">
-              <SvgIcon name="search" class="w-8 h-8 mb-8px opacity-20 text-[--text-muted] animate-pulse" />
+              <SvgIcon name="search" class="w-8 h-8 mb-8px opacity-25 text-[--text-muted] animate-pulse" />
               <span>正在建立全文索引 {{ ftStatus.indexed }}/{{ ftStatus.total }}…</span>
             </div>
 
             <div v-else-if="!query" class="flex flex-col items-center justify-center p-36px text-center text-13px text-[--text-muted]">
-              <SvgIcon name="search" class="w-8 h-8 mb-8px opacity-20 text-[--text-muted]" />
-              <span>输入关键词搜索全部文档正文（标题加权优先）</span>
+              <SvgIcon name="search" class="w-8 h-8 mb-8px opacity-25 text-[--text-muted]" />
+              <span>输入关键词搜索全部文档正文</span>
             </div>
 
             <template v-else-if="fulltextHits.length > 0">
               <div
                 v-for="(item, cIdx) in fulltextHits"
                 :key="item.id || item.href"
-                class="flex items-center justify-between px-12px py-9px rounded-xl cursor-pointer transition-all select-none group"
+                :data-palette-selected="selectedIndex === cIdx ? 'true' : undefined"
+                class="palette-row flex items-center justify-between px-12px py-9px rounded-xl cursor-pointer transition-colors select-none group"
                 :class="selectedIndex === cIdx
-                  ? 'bg-[--bg-hover] text-[--text-primary] font-medium shadow-xs ring-1 ring-[--primary-color]/40'
+                  ? 'palette-row--active bg-[--bg-hover] text-[--text-primary] font-medium'
                   : 'text-[--text-secondary] hover:bg-[--bg-hover] hover:text-[--text-primary]'"
                 @mouseenter="selectedIndex = cIdx"
                 @click="handleItemClick(item)"
@@ -159,7 +161,7 @@
                 <!-- File Name + Snippet -->
                 <div class="flex items-center gap-10px min-w-0 flex-1 mr-14px">
                   <span class="p-5px rounded-lg bg-[--bg-subtle] border border-[--border-subtle] flex-shrink-0">
-                    <SvgIcon name="file-markdown" class="w-4 h-4 text-blue-500" />
+                    <SvgIcon name="file-markdown" class="w-4 h-4 text-[--primary-color]" />
                   </span>
 
                   <div class="flex flex-col min-w-0">
@@ -169,7 +171,6 @@
                     <span v-if="item.subPath" class="text-11px text-[--text-muted] truncate font-mono mt-1px">
                       {{ item.subPath }}
                     </span>
-                    <!-- 摘要 HTML 安全构造：转义文本 + <mark>（search-index.renderSnippetHtml） -->
                     <div v-if="item.snippetHtml" class="mdr-ft-snippet" v-html="item.snippetHtml"></div>
                   </div>
                 </div>
@@ -178,7 +179,7 @@
                 <div class="flex items-center gap-6px flex-shrink-0">
                   <span
                     v-if="selectedIndex === cIdx"
-                    class="text-11px font-mono text-[--primary-color] px-8px py-3px rounded-md bg-[--primary-light] font-semibold flex items-center gap-4px border border-[--primary-color]/25 shadow-xs"
+                    class="palette-open-pill text-11px font-mono text-[--primary-color] px-8px py-3px rounded-md bg-[--primary-light] font-semibold flex items-center gap-4px"
                   >
                     ↵ 打开
                   </span>
@@ -187,7 +188,7 @@
             </template>
 
             <div v-else class="flex flex-col items-center justify-center p-36px text-center text-13px text-[--text-muted]">
-              <SvgIcon name="search" class="w-8 h-8 mb-8px opacity-20 text-[--text-muted]" />
+              <SvgIcon name="search" class="w-8 h-8 mb-8px opacity-25 text-[--text-muted]" />
               <span>正文中未找到 “{{ query }}”</span>
             </div>
           </div>
@@ -201,9 +202,10 @@
             <div
               v-for="(action, aIdx) in actions"
               :key="action.id"
-              class="flex items-center justify-between px-12px py-8px rounded-xl cursor-pointer text-13px transition-all select-none group"
+              :data-palette-selected="selectedIndex === activeListLength + aIdx ? 'true' : undefined"
+              class="palette-row flex items-center justify-between px-12px py-8px rounded-xl cursor-pointer text-13px transition-colors select-none group"
               :class="selectedIndex === activeListLength + aIdx
-                ? 'bg-[--bg-hover] text-[--text-primary] font-medium shadow-xs ring-1 ring-[--primary-color]/40'
+                ? 'palette-row--active bg-[--bg-hover] text-[--text-primary] font-medium'
                 : 'text-[--text-secondary] hover:bg-[--bg-hover] hover:text-[--text-primary]'"
               @mouseenter="selectedIndex = activeListLength + aIdx"
               @click="handleActionClick(action)"
@@ -214,7 +216,7 @@
                 </span>
                 <span class="font-medium">{{ action.title }}</span>
               </div>
-              <kbd class="mdr-kbd text-10px font-mono">
+              <kbd v-if="action.shortcut" class="mdr-kbd text-10px font-mono">
                 {{ action.shortcut }}
               </kbd>
             </div>
@@ -222,13 +224,13 @@
         </div>
 
         <!-- Footer Bar with Keyboard Hints -->
-        <div class="px-16px py-9px border-t border-[--border-color] bg-[--bg-subtle]/80 flex items-center justify-between text-11px text-[--text-muted]">
+        <div class="px-16px py-9px border-t border-[--border-color] bg-[--bg-subtle] flex items-center justify-between text-11px text-[--text-muted]">
           <div class="flex items-center gap-14px">
             <span class="flex items-center gap-4px"><kbd class="mdr-kbd text-10px font-mono">↑</kbd><kbd class="mdr-kbd text-10px font-mono">↓</kbd> 导航</span>
             <span class="flex items-center gap-4px"><kbd class="mdr-kbd text-10px font-mono">↵</kbd> 确认</span>
             <span class="flex items-center gap-4px"><kbd class="mdr-kbd text-10px font-mono">ESC</kbd> 退出</span>
           </div>
-          <span class="font-mono text-10px opacity-60">MarkCraft Quick Open</span>
+          <span class="text-11px opacity-75">快速跳转</span>
         </div>
       </div>
     </div>
@@ -237,7 +239,7 @@
 
 <script setup lang="ts">
 import SvgIcon from '@/components/SvgIcon.vue'
-import { ref, computed, watch, nextTick } from 'vue'
+import { ref, computed, watch, nextTick, onMounted, onUnmounted } from 'vue'
 import { searchPalette, type PaletteItem } from '../core/palette'
 import {
   ensureFulltextIndex,
@@ -266,56 +268,69 @@ const emit = defineEmits<{
 
 const query = ref('')
 const selectedIndex = ref(0)
+const isComposing = ref(false)
 const inputRef = ref<HTMLInputElement | null>(null)
-// R7 全文 tab：'files' 为既有文件名/章节搜索，'content' 为 WASM 全文检索
+const listRef = ref<HTMLElement | null>(null)
 const activeTab = ref<'files' | 'content'>('files')
 const fulltextHits = ref<PaletteItem[]>([])
 const ftStatus = ref<FulltextStatus>(getFulltextStatus())
 const ftElapsed = ref(0)
-const ftViaWasm = ref(true)
 let ftDebounce: number | null = null
 
 const ftStatusText = computed(() => {
   if (activeTab.value !== 'content') return ''
   if (ftStatus.value.state === 'indexing') return `索引 ${ftStatus.value.indexed}/${ftStatus.value.total}`
   if (ftStatus.value.state === 'ready' && query.value.trim()) {
-    return `${fulltextHits.value.length} 项 · ${ftElapsed.value.toFixed(0)} ms${ftViaWasm.value ? '' : ' · JS'}`
+    return `${fulltextHits.value.length} 项 · ${ftElapsed.value.toFixed(0)} ms`
   }
   return ''
 })
 
 const actions = [
-  { id: 'copy-rich', title: '一键复制富文本 (微信/知乎排版)', shortcut: '⌥C', icon: 'copy' },
-  { id: 'export-html', title: '导出为单文件 HTML (离线排版)', shortcut: '⌥H', icon: 'download' },
-  { id: 'export-md', title: '下载 Markdown 文本文件', shortcut: '⌥S', icon: 'download' },
+  { id: 'copy-rich', title: '一键复制富文本', shortcut: '⌥C', icon: 'copy' },
+  { id: 'export-html', title: '导出为离线 HTML', shortcut: '⌥H', icon: 'download' },
+  { id: 'export-md', title: '下载 Markdown 文件', shortcut: '⌥S', icon: 'download' },
   { id: 'settings', title: '打开偏好设置', shortcut: '⌘,', icon: 'settings' },
-  { id: 'theme', title: '切换界面明暗主题', shortcut: '⌘T', icon: 'sun' },
-  { id: 'raw', title: '切换所见即所得编辑 (⌘E)', shortcut: '⌘E', icon: 'file-code' },
-  { id: 'fullscreen', title: '全屏沉浸阅读', shortcut: '⌘F', icon: 'maximize' },
+  { id: 'theme', title: '切换界面主题', shortcut: '⌥⇧T', icon: 'sun' },
+  { id: 'raw', title: '切换所见即所得编辑', shortcut: '⌘E', icon: 'file-code' },
+  { id: 'fullscreen', title: '全屏沉浸阅读', shortcut: '', icon: 'maximize' },
   { id: 'print', title: '打印 / 导出 PDF', shortcut: '⌘P', icon: 'printer' }
 ]
 
-// 条目汇总与过滤位于 Rust（search_palette），此处仅异步取回结果
 const filteredItems = ref<PaletteItem[]>([])
 let searchSeq = 0
 
+function clampSelectedIndex() {
+  const max = totalCount.value
+  if (max <= 0) {
+    selectedIndex.value = 0
+  } else if (selectedIndex.value >= max) {
+    selectedIndex.value = max - 1
+  } else if (selectedIndex.value < 0) {
+    selectedIndex.value = 0
+  }
+}
+
 async function runContentSearch(): Promise<void> {
+  if (!props.visible) return
   const q = query.value
   if (!q.trim()) {
     fulltextHits.value = []
+    clampSelectedIndex()
     return
   }
-  const status = await ensureFulltextIndex(props.files)
+  const status = await ensureFulltextIndex(props.files, (s) => {
+    ftStatus.value = s
+  })
   ftStatus.value = status
   if (status.state !== 'ready') {
     fulltextHits.value = []
+    clampSelectedIndex()
     return
   }
-  const { hits, elapsedMs, viaWasm } = await searchFulltext(q, FULLTEXT_LIMIT)
-  // 异步往返期间查询/tab 可能已变：过期结果直接丢弃
-  if (q !== query.value || activeTab.value !== 'content') return
+  const { hits, elapsedMs } = await searchFulltext(q, FULLTEXT_LIMIT)
+  if (q !== query.value || activeTab.value !== 'content' || !props.visible) return
   ftElapsed.value = elapsedMs
-  ftViaWasm.value = viaWasm
   fulltextHits.value = hits.map((h) => ({
     id: h.href,
     title: h.title,
@@ -323,38 +338,41 @@ async function runContentSearch(): Promise<void> {
     subPath: '全文匹配',
     snippetHtml: renderSnippetHtml(h.snippet, h.highlights)
   }))
+  clampSelectedIndex()
 }
 
 function switchTab(tab: 'files' | 'content'): void {
-  if (activeTab.value === tab) return
+  if (activeTab.value === tab) {
+    inputRef.value?.focus()
+    return
+  }
   activeTab.value = tab
   selectedIndex.value = 0
+  nextTick(() => inputRef.value?.focus())
 }
 
 watch(
   [() => props.visible, () => props.files, () => props.headings, query, activeTab],
   async () => {
+    if (!props.visible) return
     if (activeTab.value === 'content') {
-      // 全文检索防抖 150ms：索引查询本身为内存操作，防抖主要省 bg-fetch 建索引期的重复触发
       if (ftDebounce !== null) window.clearTimeout(ftDebounce)
       ftDebounce = window.setTimeout(() => {
+        ftDebounce = null
         void runContentSearch()
       }, 150)
       return
     }
     const seq = ++searchSeq
     const items = await searchPalette(props.files, props.headings, query.value)
-    if (seq === searchSeq) {
+    if (seq === searchSeq && props.visible) {
       filteredItems.value = items
-      // 结果刷新时夹紧而非归零：输入过程中键盘选择不再跳回首项
-      selectedIndex.value = Math.min(selectedIndex.value, items.length + actions.length - 1)
-      if (selectedIndex.value < 0) selectedIndex.value = 0
+      clampSelectedIndex()
     }
   },
   { immediate: true }
 )
 
-// 当前 tab 的结果条数：键盘导航与计数共用
 const activeListLength = computed(() =>
   activeTab.value === 'content' ? fulltextHits.value.length : filteredItems.value.length
 )
@@ -364,6 +382,11 @@ function moveSelection(delta: number) {
   const max = totalCount.value
   if (max === 0) return
   selectedIndex.value = (selectedIndex.value + delta + max) % max
+  nextTick(() => {
+    listRef.value
+      ?.querySelector<HTMLElement>('[data-palette-selected="true"]')
+      ?.scrollIntoView({ block: 'nearest' })
+  })
 }
 
 function selectCurrent() {
@@ -387,17 +410,38 @@ function selectCurrent() {
 }
 
 function handleItemClick(item: PaletteItem) {
+  emit('close')
   if (item.isHeading) {
     emit('select-heading', item.href.slice(1))
   } else {
     emit('select-file', item)
   }
-  emit('close')
 }
 
 function handleActionClick(action: { id: string }) {
-  emit('trigger-action', action.id)
   emit('close')
+  emit('trigger-action', action.id)
+}
+
+// 弹窗可见时在窗口级别拦截键盘导航与 Esc，避免点击 Tab 失焦后按键失效，并完整兼容中文 IME 组合输入
+function handleWindowKeydown(e: KeyboardEvent) {
+  if (!props.visible) return
+  if (e.isComposing || isComposing.value || e.keyCode === 229) return
+
+  if (e.key === 'Escape') {
+    e.preventDefault()
+    e.stopPropagation()
+    emit('close')
+  } else if (e.key === 'ArrowDown') {
+    e.preventDefault()
+    moveSelection(1)
+  } else if (e.key === 'ArrowUp') {
+    e.preventDefault()
+    moveSelection(-1)
+  } else if (e.key === 'Enter') {
+    e.preventDefault()
+    selectCurrent()
+  }
 }
 
 watch(
@@ -411,19 +455,49 @@ watch(
       ftElapsed.value = 0
       ftStatus.value = getFulltextStatus()
       nextTick(() => inputRef.value?.focus())
-      // 预热全文索引：打开面板即后台建索引，切到全文 tab 时多半已就绪
-      void ensureFulltextIndex(props.files).then((s) => {
+      void ensureFulltextIndex(props.files, (s) => {
+        ftStatus.value = s
+      }).then((s) => {
         ftStatus.value = s
       })
-    } else if (ftDebounce !== null) {
-      window.clearTimeout(ftDebounce)
-      ftDebounce = null
+    } else {
+      isComposing.value = false
+      if (ftDebounce !== null) {
+        window.clearTimeout(ftDebounce)
+        ftDebounce = null
+      }
     }
   }
 )
+
+onMounted(() => {
+  window.addEventListener('keydown', handleWindowKeydown)
+})
+
+onUnmounted(() => {
+  if (ftDebounce !== null) {
+    window.clearTimeout(ftDebounce)
+    ftDebounce = null
+  }
+  window.removeEventListener('keydown', handleWindowKeydown)
+})
 </script>
 
 <style scoped>
+.palette-row--active {
+  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--primary-color) 42%, transparent);
+}
+
+.palette-open-pill {
+  border: 1px solid color-mix(in srgb, var(--primary-color) 30%, transparent);
+}
+
+.ft-count-badge {
+  background: color-mix(in srgb, var(--primary-color) 18%, transparent);
+  color: var(--primary-color);
+  font-weight: 600;
+}
+
 .mdr-ft-snippet {
   font-size: 11px;
   line-height: 1.6;

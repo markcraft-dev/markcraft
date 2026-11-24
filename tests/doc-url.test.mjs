@@ -64,3 +64,43 @@ test('8. parseDocUrl end-to-end: dirty pointer resolves, clean paths and anchors
   assert.equal(anchor.docHref, null)
   assert.equal(anchor.anchor, '#some-heading')
 })
+
+test('9. parseDocUrl enforces same-origin / file-only boundary and preserves %23 / %25 filenames', () => {
+  // Cross-origin pointer on https:// page is rejected (prevents SSRF / open-fetch abuse)
+  const crossOrigin = parseDocUrl('https://example.com/a.md?mdr-doc=https%3A%2F%2Fevil.invalid%2Fb.md')
+  assert.equal(crossOrigin.docHref, null)
+
+  // file:// pointer embedded on https:// page is rejected
+  const crossProto = parseDocUrl('https://example.com/a.md?mdr-doc=file%3A%2F%2F%2Fetc%2Fpasswd')
+  assert.equal(crossProto.docHref, null)
+
+  // https:// pointer embedded on file:// page is rejected
+  const fileToHttps = parseDocUrl('file:///docs/guide.md?mdr-doc=https%3A%2F%2Fevil.invalid%2Fx.md')
+  assert.equal(fileToHttps.docHref, null)
+
+  // Same-origin https:// relative pointer is accepted
+  const sameOrigin = parseDocUrl('https://example.com/docs/a.md?mdr-doc=./b.md')
+  assert.equal(sameOrigin.docHref, 'https://example.com/docs/b.md')
+
+  // Encoded %23 (#) in filename is not double-decoded into a fragment
+  const hashInName = parseDocUrl('file:///docs/guide.md?mdr-doc=' + encodeURIComponent('file:///docs/c%23-guide.md'))
+  assert.equal(hashInName.docHref, 'file:///docs/c%23-guide.md')
+})
+
+test('10. isSameDocument compares resolved doc pointers rather than raw container URLs', async () => {
+  const { isSameDocument } = await import('./.tmp/doc-url.js')
+  assert.equal(
+    isSameDocument(
+      'file:///docs/guide.md?mdr-doc=file%3A%2F%2F%2Fdocs%2Fnotes.md#s1',
+      'file:///docs/notes.md#s2'
+    ),
+    true
+  )
+  assert.equal(
+    isSameDocument(
+      'file:///docs/guide.md?mdr-doc=file%3A%2F%2F%2Fdocs%2Fnotes.md',
+      'file:///docs/guide.md'
+    ),
+    false
+  )
+})

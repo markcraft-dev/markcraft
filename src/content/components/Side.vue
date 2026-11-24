@@ -29,26 +29,25 @@
         <span>项目目录</span>
       </div>
 
-      <!-- Parent Directory Navigation Item with Explicit High-Contrast Hover -->
-      <div
+      <!-- Parent Directory Navigation Item -->
+      <button
         v-if="parentDirUrl"
-        class="parent-dir-row group flex items-center gap-7px py-5px px-8px mb-4px rounded-lg cursor-pointer text-12px text-[--text-secondary] hover:bg-[--bg-hover] hover:text-[--text-primary] transition-colors select-none"
+        type="button"
+        class="parent-dir-row group w-full flex items-center gap-7px py-5px px-8px mb-4px rounded-lg cursor-pointer border-0 bg-transparent text-12px text-[--text-secondary] hover:bg-[--bg-hover] hover:text-[--text-primary] transition-colors select-none text-left"
         title="返回上一级目录"
         @click="navigateParentDir"
       >
-        <SvgIcon name="corner-left-up" class="w-3.5 h-3.5 flex-shrink-0 text-[--text-muted] group-hover:text-[--text-primary] transition-colors"  />
+        <SvgIcon name="corner-left-up" class="w-3.5 h-3.5 flex-shrink-0 text-[--text-muted] group-hover:text-[--text-primary] transition-colors" />
         <span class="truncate font-medium">.. 返回上一级</span>
-      </div>
+      </button>
 
-      <!-- Loading State: skeleton rows while the first directory fetch is in flight.
-        file:// 冷启动时 SW 尚未唤醒会有数百毫秒重试窗口，此前版本直接显示空态造成“随机为空”错觉 -->
+      <!-- Loading State -->
       <div v-if="isLoading" class="flex flex-col gap-6px p-4px" aria-label="正在加载目录" aria-busy="true">
         <div v-for="i in 6" :key="i" class="h-22px rounded-lg bg-[--bg-hover] opacity-60 animate-pulse" :style="{ width: `${92 - i * 7}%` }"></div>
         <span class="px-8px py-4px text-11px text-[--text-muted]">正在加载目录…</span>
       </div>
 
-      <!-- Load Failure State: dark guide card in the TourBubble visual language
-        (#18181b + white + primary button), so all guidance surfaces read as one family -->
+      <!-- Load Failure State -->
       <div v-else-if="loadError" class="mx-2px rounded-2xl bg-[#18181b] text-white p-16px shadow-lg">
         <div class="flex items-center gap-8px mb-6px">
           <SvgIcon name="folder" class="w-5 h-5 opacity-60" />
@@ -57,6 +56,7 @@
         <p class="text-12px leading-relaxed text-white/80 mb-8px">{{ loadError }}</p>
         <p class="text-12px leading-relaxed text-white/60 mb-12px">请确认已在 chrome://extensions → MarkCraft 详情页开启「允许访问文件网址」</p>
         <button
+          type="button"
           class="px-12px py-6px rounded-lg text-12px font-semibold cursor-pointer border-0 bg-white text-[#18181b] hover:opacity-90 transition-opacity"
           @click="retryLoad"
         >
@@ -64,31 +64,34 @@
         </button>
       </div>
 
-      <!-- Empty Folder State (only when load succeeded but no Markdown found) -->
+      <!-- Empty Folder State -->
       <div v-else-if="folderTree.length === 0" class="flex flex-col items-center justify-center p-32px text-center text-12px text-[--text-muted]">
-        <SvgIcon name="folder" class="w-8 h-8 mb-8px opacity-25 text-[--text-muted]"  />
+        <SvgIcon name="folder" class="w-8 h-8 mb-8px opacity-25 text-[--text-muted]" />
         <span>当前目录下未找到 Markdown 文件</span>
       </div>
 
       <!-- Tree Nodes -->
-      <TreeNode
-        v-for="item in folderTree"
-        :key="item.id || item.href"
-        :item="item"
-        @toggle="handleFolderToggle"
-        @select="handleFileSelect"
-        @open-new-tab="handleOpenNewTab"
-      />
+      <div v-else role="tree" aria-label="项目目录文件树">
+        <TreeNode
+          v-for="item in folderTree"
+          :key="item.id || item.href"
+          :item="item"
+          @toggle="handleFolderToggle"
+          @select="handleFileSelect"
+          @open-new-tab="handleOpenNewTab"
+        />
+      </div>
     </div>
 
     <!-- Bottom Action Status Footer -->
     <div class="p-8px px-12px border-t border-[--border-color] bg-[--bg-sidebar] flex items-center justify-between text-12px select-none">
       <button
+        type="button"
         class="flex items-center gap-6px text-[--text-secondary] hover:text-[--text-primary] transition-colors cursor-pointer border-0 outline-none bg-transparent font-medium"
-        title="偏好设置 (⌘,)"
+        title="偏好设置"
         @click="$emit('open-settings')"
       >
-        <SvgIcon name="settings" class="w-3.5 h-3.5 text-[--text-muted]"  />
+        <SvgIcon name="settings" class="w-3.5 h-3.5 text-[--text-muted]" />
         <span>设置</span>
       </button>
 
@@ -106,7 +109,7 @@
 
 <script setup lang="ts">
 import SvgIcon from '@/components/SvgIcon.vue'
-import { ref, computed, onMounted } from 'vue'
+import { ref, computed, watch, onMounted, onUnmounted } from 'vue'
 import TreeNode from './TreeNode.vue'
 import IconButton from '@/components/IconButton.vue'
 import IconLogo from '@/components/icons/IconLogo.vue'
@@ -120,15 +123,17 @@ const props = withDefaults(
   defineProps<{
     isLocal?: boolean
     width?: number
+    activeHref?: string
   }>(),
   {
     isLocal: true,
-    width: 260
+    width: 260,
+    activeHref: ''
   }
 )
 
 const emit = defineEmits<{
-  (e: 'changeRaw', content: string, href: string): void
+  (e: 'select-doc', href: string): void
   (e: 'open-settings'): void
   (e: 'open-search'): void
   (e: 'update:width', val: number): void
@@ -139,12 +144,16 @@ const sideRef = ref<HTMLElement | null>(null)
 const sideWidth = ref(props.width)
 const folderTree = ref<TreeNodeItem[]>([])
 const currentWorkspaceRoot = ref('')
-const activeHref = ref(window.location.href)
+const activeHref = ref(props.activeHref || window.location.href)
 // 加载态 / 失败态与空目录态三分：避免首屏竞态下把“还没回来”渲染成“没有文件”
 const isLoading = ref(false)
 const loadError = ref('')
 // 串行化初始化：快速切换目录/重复挂载时丢弃过期轮次的结果，避免后到的旧响应覆盖新目录
 let loadSeq = 0
+
+function normalizeDocHref(href: string): string {
+  return (href || '').split('#')[0].split('?')[0]
+}
 
 function getSavedRoot(): string {
   try {
@@ -251,6 +260,7 @@ function retryLoad() {
 }
 
 async function handleFolderToggle(item: TreeNodeItem) {
+  item.expanded = !item.expanded
   const expanded = getSavedExpanded()
   const folderUrl = item.href.endsWith('/') ? item.href : `${item.href}/`
 
@@ -260,6 +270,8 @@ async function handleFolderToggle(item: TreeNodeItem) {
     if (!item.children || item.children.length === 0) {
       const subNodes = await fetchDirectory(item.href, expanded, activeHref.value)
       item.children = subNodes
+      // 展开加载子目录后同步通知父级，使命令面板可检索新展开的文件
+      emit('tree-loaded', [...folderTree.value])
     }
   } else {
     expanded.delete(item.href)
@@ -269,8 +281,9 @@ async function handleFolderToggle(item: TreeNodeItem) {
 }
 
 function updateActiveNodeRecursively(nodes: TreeNodeItem[], targetHref: string) {
+  const targetClean = normalizeDocHref(targetHref)
   nodes.forEach((n) => {
-    n.active = n.href === targetHref
+    n.active = normalizeDocHref(n.href) === targetClean
     if (n.children && n.children.length > 0) {
       updateActiveNodeRecursively(n.children, targetHref)
     }
@@ -282,60 +295,66 @@ function setActiveHref(href: string) {
   updateActiveNodeRecursively(folderTree.value, href)
 }
 
-async function handleFileSelect(item: TreeNodeItem) {
-  if (activeHref.value === item.href) {
+function handleFileSelect(item: TreeNodeItem) {
+  if (normalizeDocHref(activeHref.value) === normalizeDocHref(item.href)) {
     return
   }
-
-  activeHref.value = item.href
-  updateActiveNodeRecursively(folderTree.value, item.href)
-
-  try {
-    const res = await new Promise<{ ok: boolean; res?: string }>((resolve) => {
-      chrome.runtime.sendMessage({ type: 'bg-fetch', url: item.href }, (r) => resolve(r || { ok: false }))
-    })
-
-    if (res && res.ok && res.res !== undefined) {
-      // URL + history sync lives in App.handleContentChange so every
-      // switch path (sidebar, palette, popstate) stays consistent.
-      emit('changeRaw', res.res, item.href)
-      return
-    }
-  } catch (e) {
-    console.warn('In-memory load fallback:', e)
-  }
-
-  window.location.href = item.href
+  // 统一交由 App.switchToDocument 处理脏编辑确认、单调序号竞态控制与 URL 同步
+  emit('select-doc', item.href)
 }
 
 function handleOpenNewTab(item: TreeNodeItem) {
-  window.open(item.href, '_blank')
+  window.open(item.href, '_blank', 'noopener')
 }
 
+let activeResizeCleanup: (() => void) | null = null
+
 function startResize(e: MouseEvent) {
+  activeResizeCleanup?.()
   const startX = e.clientX
   const startWidth = sideWidth.value
 
   const onMouseMove = (moveEvent: MouseEvent) => {
-    const newWidth = Math.max(200, Math.min(600, startWidth + (moveEvent.clientX - startX)))
+    const maxW = Math.max(200, Math.min(600, Math.floor(window.innerWidth * 0.4)))
+    const newWidth = Math.max(200, Math.min(maxW, startWidth + (moveEvent.clientX - startX)))
     sideWidth.value = newWidth
     emit('update:width', newWidth)
     document.documentElement.style.setProperty('--side-width', `${newWidth}px`)
   }
 
-  const onMouseUp = () => {
+  const cleanup = () => {
     document.removeEventListener('mousemove', onMouseMove)
-    document.removeEventListener('mouseup', onMouseUp)
+    document.removeEventListener('mouseup', cleanup)
+    activeResizeCleanup = null
   }
 
+  activeResizeCleanup = cleanup
   document.addEventListener('mousemove', onMouseMove)
-  document.addEventListener('mouseup', onMouseUp)
+  document.addEventListener('mouseup', cleanup)
 }
+
+watch(
+  () => props.width,
+  (val) => {
+    if (typeof val === 'number' && val > 0) sideWidth.value = val
+  }
+)
+
+watch(
+  () => props.activeHref,
+  (val) => {
+    if (val) setActiveHref(val)
+  }
+)
 
 onMounted(() => {
   if (props.isLocal) {
     loadFolderTree()
   }
+})
+
+onUnmounted(() => {
+  activeResizeCleanup?.()
 })
 
 defineExpose({

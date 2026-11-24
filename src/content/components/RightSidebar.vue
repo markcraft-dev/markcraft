@@ -2,23 +2,29 @@
   <aside
     aria-label="文章大纲"
     data-tour="outline-panel"
-    class="mdr-right-side fixed top-54px right-14px bottom-14px z-30 flex flex-col bg-[--bg-card]/92 backdrop-blur-xl text-[--text-primary] rounded-2xl border border-[--border-color] shadow-lg select-none print:hidden overflow-hidden transition-[width,transform] duration-200"
+    class="mdr-right-side fixed top-54px right-14px bottom-14px z-30 flex flex-col bg-[--bg-card] text-[--text-primary] rounded-2xl border border-[--border-color] shadow-lg select-none print:hidden overflow-hidden transition-[width,transform] duration-200"
     :style="{ width: `${width}px` }"
   >
-    <!-- Card Header (Reading Radar Mini-Dashboard with Quick Filter) -->
-    <div class="p-10px px-14px border-b border-[--border-color] flex flex-col gap-6px bg-[--bg-card]/80 backdrop-blur-sm">
-      <div class="flex items-center justify-between">
-        <div class="flex items-center gap-6px">
-          <SvgIcon name="outline" class="w-4 h-4 text-[--primary-color]" />
-          <span class="text-12px font-bold text-[--text-primary] tracking-tight">文章大纲</span>
-          <span v-if="outlineList.length > 0" class="text-10px font-mono text-[--text-muted] px-5px py-1px rounded-full bg-[--bg-subtle] border border-[--border-subtle]">
+    <!-- Card Header -->
+    <div class="p-10px px-14px border-b border-[--border-color] flex flex-col gap-6px bg-[--bg-card]">
+      <div class="flex items-center justify-between flex-wrap gap-x-6px gap-y-4px">
+        <div class="flex items-center gap-6px min-w-0">
+          <SvgIcon name="outline" class="w-4 h-4 text-[--primary-color] flex-shrink-0" />
+          <span class="text-12px font-bold text-[--text-primary] tracking-tight whitespace-nowrap">文章大纲</span>
+          <span v-if="outlineList.length > 0" class="text-10px font-mono text-[--text-muted] px-5px py-1px rounded-full bg-[--bg-subtle] border border-[--border-subtle] flex-shrink-0">
             {{ outlineList.length }}
           </span>
         </div>
 
-        <div class="flex items-center gap-4px text-10px font-mono text-[--text-muted]">
-          <span class="px-5px py-1.5px rounded bg-[--bg-subtle] border border-[--border-subtle]" title="预计阅读时间">⏱️ {{ readingTime }}m</span>
-          <span class="px-5px py-1.5px rounded bg-[--bg-subtle] border border-[--border-subtle]" title="文档总字数">📝 {{ wordCount }}字</span>
+        <div class="flex items-center gap-4px text-10px font-mono text-[--text-muted] flex-shrink-0">
+          <span class="inline-flex items-center gap-3px px-5px py-1.5px rounded bg-[--bg-subtle] border border-[--border-subtle]" title="预计阅读时间">
+            <SvgIcon name="clock" class="w-3 h-3 flex-shrink-0" />
+            <span>{{ readingTime }}m</span>
+          </span>
+          <span class="inline-flex items-center gap-3px px-5px py-1.5px rounded bg-[--bg-subtle] border border-[--border-subtle]" title="文档总字数">
+            <SvgIcon name="file" class="w-3 h-3 flex-shrink-0" />
+            <span>{{ wordCount }}字</span>
+          </span>
         </div>
       </div>
 
@@ -29,12 +35,14 @@
           v-model="filterKey"
           type="text"
           placeholder="过滤章节标题..."
-          class="w-full h-26px box-border pl-24px pr-22px py-0 text-11px rounded-lg bg-[--bg-subtle] border border-[--border-subtle] text-[--text-primary] placeholder-[--text-muted] transition-all focus:outline-none focus:border-[--primary-color]"
+          class="w-full h-26px box-border pl-24px pr-22px py-0 text-11px rounded-lg bg-[--bg-subtle] border border-[--border-subtle] text-[--text-primary] placeholder-[--text-muted] transition-colors focus:outline-none focus:border-[--primary-color] select-text"
         />
         <button
           v-if="filterKey"
+          type="button"
           class="absolute right-4px p-2px rounded-full text-[--text-muted] hover:text-[--text-primary] cursor-pointer border-0 outline-none bg-transparent flex items-center justify-center"
           title="清空"
+          aria-label="清空过滤词"
           @click="filterKey = ''"
         >
           <SvgIcon name="close" class="w-2.5 h-2.5" />
@@ -45,37 +53,39 @@
     <!-- Outline Heading Items with Sleek Scrollbar & Tree Spine -->
     <div
       ref="outlineContainerRef"
-      class="outline-scroll-container flex-1 overflow-y-auto p-8px space-y-1px relative"
+      class="outline-scroll-container flex-1 overflow-y-auto p-8px"
     >
-      <!-- Continuous Guide Spine Line -->
-      <div class="absolute left-14px top-12px bottom-12px w-1px bg-[--border-subtle] pointer-events-none"></div>
-
       <div v-if="filteredOutline.length === 0" class="flex flex-col items-center justify-center p-28px text-center text-12px text-[--text-muted]">
         <SvgIcon name="outline" class="w-7 h-7 mb-6px opacity-25 text-[--text-muted]" />
         <span>{{ filterKey ? '未找到匹配章节' : '当前文档暂无标题' }}</span>
       </div>
 
-      <div
-        v-for="item in filteredOutline"
-        :key="item.id"
-        :data-heading-id="item.href.slice(1)"
-        class="outline-item-row relative py-5px px-8px rounded-lg hover:bg-[--bg-hover] text-[--text-secondary] hover:text-[--text-primary] cursor-pointer text-12px truncate transition-colors leading-relaxed group"
-        :style="{ paddingLeft: `${(item.level - 1) * 11 + 16}px` }"
-        :class="{ 'font-semibold text-[--primary-color] bg-[--primary-light] shadow-xs': activeId === item.href.slice(1) }"
-        :title="item.content"
-        role="option"
-        :aria-selected="activeId === item.href.slice(1)"
-        tabindex="0"
-        @click="handleClick(item)"
-        @keydown.enter.prevent="handleClick(item)"
-        @keydown.space.prevent="handleClick(item)"
-      >
-        <!-- Active Pip on the Guide Line -->
-        <span
-          v-if="activeId === item.href.slice(1)"
-          class="absolute left-5px top-7px bottom-7px w-2px rounded-full bg-[--primary-color]"
-        ></span>
-        <span class="truncate">{{ item.content }}</span>
+      <div v-else class="relative space-y-1px" role="listbox" aria-label="文档大纲章节">
+        <!-- Continuous Guide Spine Line（跟随列表滚动，空态隐藏） -->
+        <div class="absolute left-6px top-6px bottom-6px w-1px bg-[--border-subtle] pointer-events-none"></div>
+
+        <div
+          v-for="item in filteredOutline"
+          :key="item.id"
+          :data-heading-id="item.href.slice(1)"
+          class="outline-item-row relative py-5px px-8px rounded-lg hover:bg-[--bg-hover] text-[--text-secondary] hover:text-[--text-primary] cursor-pointer text-12px truncate transition-colors leading-relaxed group"
+          :style="{ paddingLeft: `${(item.level - 1) * 11 + 16}px` }"
+          :class="{ 'font-semibold text-[--primary-color] bg-[--primary-light] shadow-xs': activeId === item.href.slice(1) }"
+          :title="item.content"
+          role="option"
+          :aria-selected="activeId === item.href.slice(1)"
+          tabindex="0"
+          @click="handleClick(item)"
+          @keydown.enter.prevent="handleClick(item)"
+          @keydown.space.prevent="handleClick(item)"
+        >
+          <!-- Active Pip on the Guide Line -->
+          <span
+            v-if="activeId === item.href.slice(1)"
+            class="absolute left-5px top-7px bottom-7px w-2px rounded-full bg-[--primary-color]"
+          ></span>
+          <span class="truncate">{{ item.content }}</span>
+        </div>
       </div>
     </div>
 
@@ -229,23 +239,29 @@ function handleWindowScroll() {
   }
 }
 
+let activeResizeCleanup: (() => void) | null = null
+
 function startResize(e: MouseEvent) {
+  activeResizeCleanup?.()
   const startX = e.clientX
   const startWidth = props.width
 
   const onMouseMove = (moveEvent: MouseEvent) => {
-    const newWidth = Math.max(200, Math.min(440, startWidth - (moveEvent.clientX - startX)))
+    const maxW = Math.max(200, Math.min(440, Math.floor(window.innerWidth * 0.4)))
+    const newWidth = Math.max(200, Math.min(maxW, startWidth - (moveEvent.clientX - startX)))
     emit('update:width', newWidth)
     document.documentElement.style.setProperty('--right-side-width', `${newWidth}px`)
   }
 
-  const onMouseUp = () => {
+  const cleanup = () => {
     document.removeEventListener('mousemove', onMouseMove)
-    document.removeEventListener('mouseup', onMouseUp)
+    document.removeEventListener('mouseup', cleanup)
+    activeResizeCleanup = null
   }
 
+  activeResizeCleanup = cleanup
   document.addEventListener('mousemove', onMouseMove)
-  document.addEventListener('mouseup', onMouseUp)
+  document.addEventListener('mouseup', cleanup)
 }
 
 watch(
@@ -267,6 +283,7 @@ onMounted(() => {
 })
 
 onUnmounted(() => {
+  activeResizeCleanup?.()
   window.removeEventListener('scroll', handleWindowScroll)
   window.removeEventListener('resize', handleWindowScroll)
   if (clickResetTimer) clearTimeout(clickResetTimer)

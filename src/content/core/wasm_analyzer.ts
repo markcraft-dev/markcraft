@@ -19,22 +19,23 @@ let wasmPromise: Promise<WasmAnalyzer | null> | null = null
 
 export function loadAnalyzer(): Promise<WasmAnalyzer | null> {
   if (!wasmPromise) {
-    const wasmUrl = typeof chrome !== 'undefined' && chrome.runtime?.getURL
-      ? chrome.runtime.getURL('content/wasm/markdown_analyzer.js')
-      : '../wasm/markdown_analyzer.js'
-    wasmPromise = import(/* @vite-ignore */ wasmUrl)
-      .then(async (module) => {
+    wasmPromise = (async (): Promise<WasmAnalyzer | null> => {
+      try {
+        const wasmUrl =
+          typeof chrome !== 'undefined' && chrome.runtime?.getURL
+            ? chrome.runtime.getURL('content/wasm/markdown_analyzer.js')
+            : new URL('../wasm/markdown_analyzer.js', import.meta.url).href
+        const module = await import(/* @vite-ignore */ wasmUrl)
         const analyzer = module as unknown as WasmAnalyzer
-        // 统一在此完成一次性初始化：导出函数依赖模块级 wasm 实例，
-        // 未初始化就调用会直接 TypeError（此前只有目录解析路径初始化过）
+        // 统一在此完成一次性初始化：导出函数依赖模块级 wasm 实例
         await analyzer.default()
         return analyzer
-      })
-      .catch((err) => {
-        // 加载或初始化失败：缓存 null 短路，所有调用方统一走 JS 回退
+      } catch (err) {
+        // 加载、getURL 同步抛错（如扩展上下文失效）或初始化失败：缓存 null 短路走 JS 回退
         console.debug('[MarkCraft] WASM analyzer unavailable, using JS fallback:', err)
         return null
-      })
+      }
+    })()
   }
   return wasmPromise
 }

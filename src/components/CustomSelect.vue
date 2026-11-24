@@ -9,11 +9,12 @@
   >
     <!-- Trigger Button -->
     <button
+      ref="triggerRef"
       type="button"
-      class="custom-select-trigger w-full flex items-center justify-between gap-8px py-6.5px px-9px rounded-lg border transition-all text-12px outline-none cursor-pointer"
+      class="custom-select-trigger w-full flex items-center justify-between gap-8px py-6.5px px-9px rounded-lg border transition-colors text-12px text-[--text-primary] outline-none cursor-pointer"
       :class="[
         isOpen
-          ? 'border-[--primary-color] ring-2 ring-blue-500/20 bg-[--bg-page]'
+          ? 'border-[--primary-color] bg-[--bg-page] shadow-xs'
           : 'border-[--border-color] bg-[--bg-subtle] hover:border-[--text-muted] hover:bg-[--bg-hover]'
       ]"
       :disabled="disabled"
@@ -24,23 +25,20 @@
     >
       <span class="flex items-center gap-6px min-w-0 truncate text-left">
         <span class="font-medium text-[--text-primary] truncate">{{ selectedOption?.label || placeholder }}</span>
-        <span v-if="selectedOption?.subLabel" class="text-11px text-[--text-muted] truncate font-normal opacity-80">
-          ({{ selectedOption.subLabel }})
+        <span
+          v-if="selectedOption?.subLabel"
+          class="text-10.5px px-5px py-0.5 rounded font-mono text-[--text-muted] bg-[--bg-page] border border-[--border-subtle] truncate flex-shrink-0"
+        >
+          {{ selectedOption.subLabel }}
         </span>
       </span>
 
       <!-- Chevron Arrow -->
       <span
-        class="flex-shrink-0 text-[--text-muted] transition-transform duration-200"
+        class="flex-shrink-0 text-[--text-muted] transition-transform duration-200 flex items-center"
         :class="{ 'rotate-180 text-[--primary-color]': isOpen }"
       >
-        <svg class="w-3.5 h-3.5" viewBox="0 0 20 20" fill="currentColor">
-          <path
-            fill-rule="evenodd"
-            d="M5.23 7.21a.75.75 0 011.06.02L10 11.168l3.71-3.938a.75.75 0 111.08 1.04l-4.25 4.5a.75.75 0 01-1.08 0l-4.25-4.5a.75.75 0 01.02-1.06z"
-            clip-rule="evenodd"
-          />
-        </svg>
+        <SvgIcon name="chevron-down" class="w-3.5 h-3.5" />
       </span>
     </button>
 
@@ -49,7 +47,8 @@
       <div
         v-if="isOpen"
         ref="menuRef"
-        class="custom-select-menu absolute left-0 right-0 top-[calc(100%+4px)] z-50 min-w-full rounded-xl p-4px shadow-xl border border-[--border-color] bg-[--bg-card]/98 backdrop-blur-xl max-h-220px overflow-y-auto"
+        class="custom-select-menu absolute left-0 right-0 z-50 min-w-full rounded-xl p-4px shadow-xl border border-[--border-color] bg-[--bg-card] max-h-220px overflow-y-auto"
+        :class="openUpward ? 'bottom-[calc(100%+4px)]' : 'top-[calc(100%+4px)]'"
         role="listbox"
         tabindex="-1"
       >
@@ -87,13 +86,7 @@
 
           <!-- Active Checkmark -->
           <span v-if="option.value === modelValue" class="flex-shrink-0 text-[--primary-color] flex items-center">
-            <svg class="w-3.5 h-3.5" viewBox="0 0 20 20" fill="currentColor">
-              <path
-                fill-rule="evenodd"
-                d="M16.707 5.293a1 1 0 010 1.414l-8 8a1 1 0 01-1.414 0l-4-4a1 1 0 011.414-1.414L8 12.586l7.293-7.293a1 1 0 011.414 0z"
-                clip-rule="evenodd"
-              />
-            </svg>
+            <SvgIcon name="check" class="w-3.5 h-3.5" />
           </span>
         </div>
       </div>
@@ -102,6 +95,7 @@
 </template>
 
 <script setup lang="ts">
+import SvgIcon from '@/components/SvgIcon.vue'
 import { ref, computed, onMounted, onUnmounted, nextTick } from 'vue'
 
 export interface SelectOption {
@@ -129,7 +123,9 @@ const emit = defineEmits<{
 }>()
 
 const isOpen = ref(false)
+const openUpward = ref(false)
 const containerRef = ref<HTMLElement | null>(null)
+const triggerRef = ref<HTMLButtonElement | null>(null)
 const menuRef = ref<HTMLElement | null>(null)
 const highlightedIndex = ref(-1)
 const highlightedEl = ref<HTMLElement | null>(null)
@@ -137,6 +133,19 @@ const highlightedEl = ref<HTMLElement | null>(null)
 const selectedOption = computed(() => {
   return props.options.find(opt => opt.value === props.modelValue)
 })
+
+function computePlacement() {
+  const trigger = triggerRef.value
+  if (!trigger) {
+    openUpward.value = false
+    return
+  }
+  const rect = trigger.getBoundingClientRect()
+  const spaceBelow = window.innerHeight - rect.bottom
+  const spaceAbove = rect.top
+  const estimatedHeight = Math.min(220, props.options.length * 34 + 12)
+  openUpward.value = spaceBelow < estimatedHeight + 12 && spaceAbove > spaceBelow
+}
 
 function toggleDropdown() {
   if (props.disabled) return
@@ -148,6 +157,7 @@ function toggleDropdown() {
 }
 
 function openDropdown() {
+  computePlacement()
   isOpen.value = true
   const curIdx = props.options.findIndex(opt => opt.value === props.modelValue)
   highlightedIndex.value = curIdx >= 0 ? curIdx : 0
@@ -165,6 +175,7 @@ function selectOption(option: SelectOption) {
   emit('update:modelValue', option.value)
   emit('change', option.value)
   closeDropdown()
+  triggerRef.value?.focus()
 }
 
 function scrollToHighlighted() {
@@ -210,10 +221,22 @@ function handleKeydown(e: KeyboardEvent) {
       e.preventDefault()
       e.stopPropagation()
       closeDropdown()
+      triggerRef.value?.focus()
       break
     case 'Tab':
       closeDropdown()
       break
+  }
+}
+
+// 捕获阶段优先拦截 Escape，保证嵌套在弹窗内的下拉菜单只关最内层，不误关外层 SettingsModal
+function handleWindowKeydownCapture(e: KeyboardEvent) {
+  if (!isOpen.value) return
+  if (e.key === 'Escape') {
+    e.preventDefault()
+    e.stopImmediatePropagation()
+    closeDropdown()
+    triggerRef.value?.focus()
   }
 }
 
@@ -225,10 +248,12 @@ function handlePointerDownOutside(e: PointerEvent) {
 
 onMounted(() => {
   window.addEventListener('pointerdown', handlePointerDownOutside, true)
+  window.addEventListener('keydown', handleWindowKeydownCapture, true)
 })
 
 onUnmounted(() => {
   window.removeEventListener('pointerdown', handlePointerDownOutside, true)
+  window.removeEventListener('keydown', handleWindowKeydownCapture, true)
 })
 </script>
 

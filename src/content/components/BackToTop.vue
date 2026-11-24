@@ -2,8 +2,11 @@
   <transition name="fade">
     <button
       v-show="visible"
-      class="back-to-top-btn fixed bottom-32px right-32px z-40 w-48px h-48px flex items-center justify-center rounded-full bg-[--bg-card] text-[--text-secondary] shadow-lg backdrop-blur-md hover:text-[--primary-color] transition-all cursor-pointer select-none print:hidden border-0 outline-none p-0 group"
-      :title="`已阅读 ${progressPercent}% - 点击回到顶部`"
+      type="button"
+      class="back-to-top-btn fixed bottom-32px z-40 w-48px h-48px flex items-center justify-center rounded-full bg-[--bg-card] text-[--text-secondary] shadow-lg backdrop-blur-md hover:text-[--primary-color] transition-[right,color,opacity,transform] duration-200 cursor-pointer select-none print:hidden border-0 outline-none p-0 group"
+      :style="{ right: `${rightOffset}px` }"
+      :title="`已阅读 ${progressPercent}%，点击回到顶部`"
+      :aria-label="`已阅读 ${progressPercent}%，回到顶部`"
       @click="scrollToTop"
     >
       <!-- Circular Progress SVG Ring -->
@@ -42,6 +45,15 @@
 <script setup lang="ts">
 import SvgIcon from '@/components/SvgIcon.vue'
 import { ref, computed, onMounted, onUnmounted } from 'vue'
+
+withDefaults(
+  defineProps<{
+    rightOffset?: number
+  }>(),
+  {
+    rightOffset: 28
+  }
+)
 
 const visible = ref(false)
 const progress = ref(0)

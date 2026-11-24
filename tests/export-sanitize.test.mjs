@@ -82,3 +82,36 @@ test('R0: sanitizeHtml without DOM falls back to the string stage', () => {
   assert.equal(out.includes('<script'), false)
   assert.equal(out.includes('<p>hi</p>'), true)
 })
+
+test('R0 hardening: tag reconstruction, mXSS containers, SVG animate, CSS escapes, mailto/tel', () => {
+  // Nested tag reconstruction: <scr<iframe></iframe>ipt> must not reassemble <script>
+  const nested = stripDangerousElements('<scr<iframe></iframe>ipt>alert(1)</scr<iframe></iframe>ipt>')
+  assert.equal(/<script\b/i.test(nested), false)
+
+  // Space/attribute in closing tag: </script foo>
+  const dirtyClose = stripDangerousElements('<script>alert(1)</script foo><p>ok</p>')
+  assert.equal(dirtyClose.includes('alert(1)'), false)
+  assert.equal(dirtyClose.includes('<p>ok</p>'), true)
+
+  // mXSS / interactive / animation elements dropped
+  const mxss = stripDangerousElements(
+    '<noscript><img src=x onerror=alert(1)></noscript>' +
+    '<template><script>alert(2)</script></template>' +
+    '<form action="https://evil"><input type="text"></form>' +
+    '<svg><foreignObject><body><script>alert(3)</script></body></foreignObject><set attributeName="onbegin" to="alert(4)"/></svg>' +
+    '<p>safe</p>'
+  )
+  for (const bad of ['<noscript', '<template', '<form', '<foreignObject', '<set', 'alert(']) {
+    assert.equal(mxss.includes(bad), false, `must drop ${bad}`)
+  }
+  assert.equal(mxss.includes('<p>safe</p>'), true)
+
+  // CSS escape evasion in @import
+  assert.equal(stripCssImports('@\\69mport url("https://evil/x.css");.ok{color:red}').includes('evil'), false)
+  assert.equal(stripCssImports('@im\\70 ort "https://evil/x.css";.ok{color:red}').includes('evil'), false)
+
+  // Safe mailto: and tel: links allowed, javascript: still blocked
+  assert.equal(isSafeUrl('mailto:team@example.com'), true)
+  assert.equal(isSafeUrl('tel:+1-555-0100'), true)
+  assert.equal(isSafeUrl('javascript://%0aalert(1)'), false)
+})

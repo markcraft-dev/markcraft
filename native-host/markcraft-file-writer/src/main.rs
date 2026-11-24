@@ -8,34 +8,93 @@
 //! 显式拒绝符号链接目标；缺省仅放行 Markdown/文本后缀（可用宿主同目录
 //! allowed_paths.json 扩展白名单）；临时文件以 O_EXCL 独占创建，不跟随符号链接。
 
-use std::io::{Read, Write};
-use std::path::{Path, PathBuf};
+use std::io::{self, Read, Write};
+use std::path::{Component, Path, PathBuf};
 
 const MAX_MESSAGE_BYTES: u32 = 64 * 1024 * 1024;
+const MAX_RESPONSE_BYTES: usize = 1024 * 1024;
 
-/// 读取一条 Native Messaging 帧；stdin 关闭（EOF）或帧非法时返回 None。
-fn read_message(reader: &mut impl Read) -> Option<Vec<u8>> {
-    let mut len_buf = [0u8; 4];
-    reader.read_exact(&mut len_buf).ok()?;
-    let len = u32::from_le_bytes(len_buf);
-    if len > MAX_MESSAGE_BYTES {
-        return None;
-    }
-    let mut buf = vec![0u8; len as usize];
-    reader.read_exact(&mut buf).ok()?;
-    Some(buf)
+/// 帧读取结果：区分正常 EOF 与超限/损坏帧。
+enum ReadFrame {
+    Message(Vec<u8>),
+    TooLarge,
+    Eof,
 }
 
-fn write_message(writer: &mut impl Write, value: &serde_json::Value) {
-    let bytes = value.to_string().into_bytes();
+/// 读取一条 Native Messaging 帧；使用 `take()` 增量读取避免攻击者伪造 64 MiB 长度头触发空分配。
+fn read_message(reader: &mut impl Read) -> ReadFrame {
+    let mut len_buf = [0u8; 4];
+    if reader.read_exact(&mut len_buf).is_err() {
+        return ReadFrame::Eof;
+    }
+    let len = u32::from_le_bytes(len_buf);
+    if len > MAX_MESSAGE_BYTES {
+        return ReadFrame::TooLarge;
+    }
+    let mut buf = Vec::with_capacity((len as usize).min(64 * 1024));
+    match reader.take(u64::from(len)).read_to_end(&mut buf) {
+        Ok(n) if n == len as usize => ReadFrame::Message(buf),
+        _ => ReadFrame::Eof,
+    }
+}
+
+fn write_message(writer: &mut impl Write, value: &serde_json::Value) -> io::Result<()> {
+    let mut bytes = value.to_string().into_bytes();
+    if bytes.len() > MAX_RESPONSE_BYTES {
+        bytes = error_response("response exceeded native messaging limit")
+            .to_string()
+            .into_bytes();
+    }
     let len = (bytes.len() as u32).to_le_bytes();
-    let _ = writer.write_all(&len);
-    let _ = writer.write_all(&bytes);
-    let _ = writer.flush();
+    writer.write_all(&len)?;
+    writer.write_all(&bytes)?;
+    writer.flush()
 }
 
 fn error_response(message: &str) -> serde_json::Value {
     serde_json::json!({ "ok": false, "error": message })
+}
+
+/// 校验并规范化待写入目标路径：
+/// 1. 必须为绝对路径且不含 `..` 父目录穿越段；
+/// 2. 必须已存在、非符号链接、为普通文件（fail-closed）；
+/// 3. 将父目录 `canonicalize()` 后与叶文件名重组，封堵中间目录软链绕过前缀白名单。
+fn resolve_verified_target(raw_path: &str) -> Result<(PathBuf, std::fs::Metadata), String> {
+    let target = Path::new(raw_path);
+    if !target.is_absolute() {
+        return Err("path must be absolute".to_string());
+    }
+    if target
+        .components()
+        .any(|c| matches!(c, Component::ParentDir))
+    {
+        return Err("path must not contain parent directory traversal".to_string());
+    }
+    let meta =
+        std::fs::symlink_metadata(target).map_err(|_| "target file does not exist".to_string())?;
+    if meta.file_type().is_symlink() {
+        return Err("target is a symlink; refusing to replace".to_string());
+    }
+    if !meta.file_type().is_file() {
+        return Err("target is not a regular file".to_string());
+    }
+    let parent = target
+        .parent()
+        .ok_or_else(|| "target has no parent".to_string())?;
+    let file_name = target
+        .file_name()
+        .ok_or_else(|| "target has no file name".to_string())?;
+    let canonical_parent = parent
+        .canonicalize()
+        .map_err(|e| format!("cannot canonicalize parent directory: {e}"))?;
+    let canonical_target = canonical_parent.join(file_name);
+    // 二次校验规范化后的叶节点不是符号链接（抵御父目录软链指向另一软链）
+    let canonical_meta = std::fs::symlink_metadata(&canonical_target)
+        .map_err(|_| "target file does not exist".to_string())?;
+    if canonical_meta.file_type().is_symlink() || !canonical_meta.file_type().is_file() {
+        return Err("target is a symlink; refusing to replace".to_string());
+    }
+    Ok((canonical_target, canonical_meta))
 }
 
 /// 处理单条写入请求；任何失败都以 {"ok": false, "error"} 响应而非 panic，
@@ -52,29 +111,18 @@ pub fn handle_request(bytes: &[u8]) -> serde_json::Value {
         return error_response("missing content");
     };
 
-    let target = Path::new(path);
-    if !target.is_absolute() {
-        return error_response("path must be absolute");
-    }
-    // 只覆盖既有文件：目标不存在说明路径有误，拒绝写入防止误建文件
-    if !target.is_file() {
-        return error_response("target file does not exist");
-    }
-    // 显式拒绝符号链接目标：保存语义是「覆盖原文件本体」，
-    // rename 替换软链会把链接本体换成普通文件，链接目标静默停止同步（数据分叉）
-    if let Ok(meta) = target.symlink_metadata() {
-        if meta.file_type().is_symlink() {
-            return error_response("target is a symlink; refusing to replace");
-        }
-    }
-    // 写入门控（纵深防御）：缺省仅放行 Markdown/文本后缀，杜绝扩展上下文
+    let (canonical_target, target_meta) = match resolve_verified_target(path) {
+        Ok(v) => v,
+        Err(msg) => return error_response(&msg),
+    };
+    // 写入门控（纵深防御）：缺省仅放行 Markdown 后缀，杜绝扩展上下文
     // 被攻破后覆写 ~/.zshrc 等任意既有文件；需要更宽时可配置 allowed_paths.json
     let allowed = AllowedPaths::load();
-    if !allowed.allows(target) {
+    if !allowed.allows(&canonical_target) {
         return error_response("target not allowed by write policy (allowed_paths.json)");
     }
     // 原子替换：先写同目录临时文件再 rename，避免中途失败损坏原文件
-    match atomic_write(target, content) {
+    match atomic_write(&canonical_target, content, &target_meta) {
         Ok(()) => serde_json::json!({ "ok": true }),
         Err(e) => error_response(&e),
     }
@@ -83,63 +131,98 @@ pub fn handle_request(bytes: &[u8]) -> serde_json::Value {
 /// 写入策略：前缀或后缀命中即放行。缺省后缀白名单与扩展侧的 Markdown
 /// 过滤清单一致，正常保存流不受影响。
 struct AllowedPaths {
-    prefixes: Vec<String>,
+    prefixes: Vec<PathBuf>,
     suffixes: Vec<String>,
 }
 
 impl AllowedPaths {
     fn default_suffixes() -> Vec<String> {
-        [".md", ".mkd", ".markdown", ".txt", ".mdx", ".mdc"]
+        [".md", ".mkd", ".markdown", ".mdx", ".mdc"]
             .iter()
-            .map(|s| s.to_string())
+            .map(|s| (*s).to_string())
             .collect()
     }
 
-    /// 从宿主可执行文件同目录的 allowed_paths.json 读取可选配置：
-    /// {"prefixes": ["/abs/dir/"], "suffixes": [".md"]}。
-    /// 缺失或解析失败时使用缺省策略（失败安全）。
-    fn load() -> Self {
-        let mut config = AllowedPaths { prefixes: Vec::new(), suffixes: Self::default_suffixes() };
-        let Ok(exe) = std::env::current_exe() else {
-            return config;
-        };
-        let Some(dir) = exe.parent() else {
-            return config;
-        };
-        let Ok(raw) = std::fs::read_to_string(dir.join("allowed_paths.json")) else {
-            return config;
-        };
-        let Ok(value) = serde_json::from_str::<serde_json::Value>(&raw) else {
-            return config;
+    fn normalize_prefix(raw: &str) -> Option<PathBuf> {
+        if raw.is_empty() {
+            return None;
+        }
+        let p = PathBuf::from(raw);
+        if !p.is_absolute() {
+            return None;
+        }
+        // 目录存在时 canonicalize，保证与 canonical_target 同源（如 macOS /var -> /private/var）
+        Some(p.canonicalize().unwrap_or(p))
+    }
+
+    fn from_json(value: &serde_json::Value) -> Self {
+        let mut config = AllowedPaths {
+            prefixes: Vec::new(),
+            suffixes: Self::default_suffixes(),
         };
         if let Some(entries) = value.get("prefixes").and_then(|v| v.as_array()) {
             config.prefixes = entries
                 .iter()
-                .filter_map(|v| v.as_str().map(str::to_string))
+                .filter_map(|v| v.as_str().and_then(Self::normalize_prefix))
                 .collect();
         }
+        // 显式提供 `"suffixes": []` 时尊重用户意图（仅允许 prefixes 白名单），不再静默回退默认后缀
         if let Some(entries) = value.get("suffixes").and_then(|v| v.as_array()) {
-            let suffixes: Vec<String> = entries
+            config.suffixes = entries
                 .iter()
                 .filter_map(|v| v.as_str().map(str::to_string))
                 .collect();
-            if !suffixes.is_empty() {
-                config.suffixes = suffixes;
-            }
         }
         config
     }
 
+    /// 从配置目录或宿主同目录的 allowed_paths.json 读取可选配置：
+    /// 优先 `~/.config/markcraft/allowed_paths.json`，其次可执行文件同目录 `allowed_paths.json`。
+    /// 缺失或解析失败时使用缺省策略（失败安全）。
+    fn load() -> Self {
+        let mut candidates: Vec<PathBuf> = Vec::new();
+        if let Ok(home) = std::env::var("HOME") {
+            candidates.push(
+                PathBuf::from(home)
+                    .join(".config")
+                    .join("markcraft")
+                    .join("allowed_paths.json"),
+            );
+        }
+        if let Ok(exe) = std::env::current_exe() {
+            if let Some(dir) = exe.parent() {
+                candidates.push(dir.join("allowed_paths.json"));
+            }
+        }
+        for path in candidates {
+            if let Ok(raw) = std::fs::read_to_string(&path) {
+                if let Ok(value) = serde_json::from_str::<serde_json::Value>(&raw) {
+                    return Self::from_json(&value);
+                }
+            }
+        }
+        AllowedPaths {
+            prefixes: Vec::new(),
+            suffixes: Self::default_suffixes(),
+        }
+    }
+
     fn allows(&self, target: &Path) -> bool {
-        let path = target.to_string_lossy();
+        if target
+            .components()
+            .any(|c| matches!(c, Component::ParentDir))
+        {
+            return false;
+        }
+        // 使用 Path::starts_with 按路径分量比较，彻底杜绝 `/notes` 误匹配 `/notes-secret`
         if self
             .prefixes
             .iter()
-            .any(|prefix| !prefix.is_empty() && path.starts_with(prefix.as_str()))
+            .any(|prefix| target.starts_with(prefix))
         {
             return true;
         }
-        let lower = path.to_lowercase();
+        let lower = target.to_string_lossy().to_lowercase();
         self.suffixes
             .iter()
             .any(|suffix| !suffix.is_empty() && lower.ends_with(&suffix.to_lowercase()))
@@ -148,14 +231,12 @@ impl AllowedPaths {
 
 /// 同目录写入临时文件后原子 rename 覆盖目标；失败时清理临时文件。
 ///
-/// 临时文件用 `create_new(true)`（O_EXCL）独占创建：不覆盖任何既有路径，
-/// 也不会跟随攻击者预置的同名符号链接穿透写到目录外；文件名含 pid 与
-/// 纳秒时间戳，碰撞时换名重试。
-fn atomic_write(target: &Path, content: &str) -> Result<(), String> {
-    let file_name = target
-        .file_name()
-        .ok_or_else(|| "target has no file name".to_string())?
-        .to_string_lossy();
+/// 安全与兼容性：
+/// - 临时文件采用定长命名 `.markcraft-{pid}-{nanos}-{attempt}.tmp`（不拼接原文件名），
+///   避免 70+ 汉字长文件名触发 `ENAMETOOLONG`；
+/// - Unix 上以 `0o600` 权限 + `O_EXCL` 独占创建，避免写入窗口泄露 `0600` 敏感文件，
+///   并在句柄上复原原文件权限位（`mode & 0o777`，剔除 setuid/setgid/sticky 位）。
+fn atomic_write(target: &Path, content: &str, orig_meta: &std::fs::Metadata) -> Result<(), String> {
     let parent = target
         .parent()
         .ok_or_else(|| "target has no parent".to_string())?;
@@ -167,14 +248,17 @@ fn atomic_write(target: &Path, content: &str) -> Result<(), String> {
     let mut created: Option<(PathBuf, std::fs::File)> = None;
     for attempt in 0..8u32 {
         let candidate = parent.join(format!(
-            ".{file_name}.markcraft-{}-{nanos:x}-{attempt}.tmp",
+            ".markcraft-{}-{nanos:x}-{attempt}.tmp",
             std::process::id()
         ));
-        match std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&candidate)
+        let mut opts = std::fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
         {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        match opts.open(&candidate) {
             Ok(file) => {
                 created = Some((candidate, file));
                 break;
@@ -190,14 +274,20 @@ fn atomic_write(target: &Path, content: &str) -> Result<(), String> {
     let write_result = file
         .write_all(content.as_bytes())
         .and_then(|()| file.sync_all());
-    drop(file);
-    // 复制原文件权限后再换入：否则覆盖 0600 等受限文件会被 umask 默认
-    // 权限（通常 0644）放宽，造成隐私回退；复制失败不阻塞保存
     if write_result.is_ok() {
-        if let Ok(meta) = std::fs::metadata(target) {
-            let _ = std::fs::set_permissions(&tmp, meta.permissions());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let safe_mode = orig_meta.permissions().mode() & 0o777;
+            let _ = file.set_permissions(std::fs::Permissions::from_mode(safe_mode));
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = file.set_permissions(orig_meta.permissions());
         }
     }
+    drop(file);
+
     let rename_result = match write_result {
         Err(e) => Err(e),
         Ok(()) => std::fs::rename(&tmp, target),
@@ -212,9 +302,20 @@ fn atomic_write(target: &Path, content: &str) -> Result<(), String> {
 fn main() {
     let mut stdin = std::io::stdin().lock();
     let mut stdout = std::io::stdout().lock();
-    while let Some(message) = read_message(&mut stdin) {
-        let response = handle_request(&message);
-        write_message(&mut stdout, &response);
+    loop {
+        match read_message(&mut stdin) {
+            ReadFrame::Message(message) => {
+                let response = handle_request(&message);
+                if write_message(&mut stdout, &response).is_err() {
+                    break;
+                }
+            }
+            ReadFrame::TooLarge => {
+                let _ = write_message(&mut stdout, &error_response("message exceeds 64 MiB limit"));
+                break;
+            }
+            ReadFrame::Eof => break,
+        }
     }
 }
 
@@ -294,28 +395,94 @@ mod tests {
         let request = serde_json::json!({ "path": path.to_str().unwrap(), "content": "x" });
         let response = handle_request(request.to_string().as_bytes());
         assert_eq!(response["ok"], serde_json::json!(false));
-        assert_eq!(std::fs::read_to_string(&path).unwrap(), "old", "目标内容不得被改动");
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            "old",
+            "目标内容不得被改动"
+        );
         std::fs::remove_file(&path).ok();
     }
 
     #[test]
     fn default_policy_allows_markdown_suffixes_only() {
-        let policy = AllowedPaths { prefixes: Vec::new(), suffixes: AllowedPaths::default_suffixes() };
+        let policy = AllowedPaths {
+            prefixes: Vec::new(),
+            suffixes: AllowedPaths::default_suffixes(),
+        };
         assert!(policy.allows(Path::new("/Users/x/notes/a.md")));
-        assert!(policy.allows(Path::new("/Users/x/notes/a.TXT")));
         assert!(policy.allows(Path::new("/Users/x/notes/a.markdown")));
+        assert!(policy.allows(Path::new("/Users/x/notes/a.MDX")));
+        assert!(!policy.allows(Path::new("/Users/x/notes/a.TXT")));
         assert!(!policy.allows(Path::new("/Users/x/.zshrc")));
         assert!(!policy.allows(Path::new("/Users/x/script.sh")));
     }
 
     #[test]
-    fn prefix_whitelist_extends_write_scope() {
-        let policy = AllowedPaths {
-            prefixes: vec!["/Users/x/notes/".to_string()],
-            suffixes: AllowedPaths::default_suffixes(),
-        };
+    fn prefix_whitelist_prevents_sibling_and_traversal_bypass() {
+        let policy = AllowedPaths::from_json(&serde_json::json!({
+            "prefixes": ["/Users/x/notes"],
+            "suffixes": []
+        }));
         assert!(policy.allows(Path::new("/Users/x/notes/config.json")));
-        assert!(!policy.allows(Path::new("/Users/x/other/config.json")));
+        assert!(!policy.allows(Path::new("/Users/x/notes-secret/config.json")));
+        assert!(!policy.allows(Path::new("/Users/x/notes/../../.zshrc")));
+        // 显式 `"suffixes": []` 时不得回退默认 `.md` 后缀放行白名单外路径
+        assert!(!policy.allows(Path::new("/Users/x/other/a.md")));
+    }
+
+    #[test]
+    fn refuses_parent_dir_traversal_in_request() {
+        let path = temp_markdown_path("traversal.md");
+        std::fs::write(&path, "old").unwrap();
+        let dir = path.parent().unwrap();
+        let dirty = format!(
+            "{}/../{}/traversal.md",
+            dir.display(),
+            dir.file_name().unwrap().to_string_lossy()
+        );
+        let request = serde_json::json!({ "path": dirty, "content": "hacked" });
+        let response = handle_request(request.to_string().as_bytes());
+        assert_eq!(response["ok"], serde_json::json!(false));
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "old");
+        std::fs::remove_file(&path).ok();
+    }
+
+    #[test]
+    fn atomic_write_handles_long_cjk_filename() {
+        // 75 个汉字（225 字节）接近 255 字节文件系统上限；定长临时文件名应写入成功
+        let long_name = format!("{}.md", "文".repeat(75));
+        let path = temp_markdown_path(&long_name);
+        std::fs::write(&path, "old").unwrap();
+        let request = serde_json::json!({
+            "path": path.to_str().unwrap(),
+            "content": "long name ok"
+        });
+        let response = handle_request(request.to_string().as_bytes());
+        assert_eq!(response["ok"], serde_json::json!(true));
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "long name ok");
+        std::fs::remove_file(&path).ok();
+    }
+
+    #[test]
+    fn framing_roundtrip_and_oversize_guard() {
+        let mut buf = Vec::new();
+        let payload = serde_json::json!({ "ok": true });
+        super::write_message(&mut buf, &payload).unwrap();
+        let mut cursor = std::io::Cursor::new(buf);
+        match super::read_message(&mut cursor) {
+            super::ReadFrame::Message(raw) => {
+                let decoded: serde_json::Value = serde_json::from_slice(&raw).unwrap();
+                assert_eq!(decoded, payload);
+            }
+            _ => panic!("expected framed message"),
+        }
+        // 超限长度头不得分配 64MiB 以上内存
+        let huge = (super::MAX_MESSAGE_BYTES + 1).to_le_bytes();
+        let mut huge_cursor = std::io::Cursor::new(huge.to_vec());
+        assert!(matches!(
+            super::read_message(&mut huge_cursor),
+            super::ReadFrame::TooLarge
+        ));
     }
 
     #[cfg(unix)]
@@ -337,7 +504,12 @@ mod tests {
 
     #[test]
     fn atomic_write_leaves_no_temp_files() {
-        let path = temp_markdown_path("atomic.md");
+        let dir = std::env::temp_dir().join(format!(
+            "markcraft-file-writer-atomic-{}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("atomic.md");
         std::fs::write(&path, "old").unwrap();
         let request = serde_json::json!({
             "path": path.to_str().unwrap(),
@@ -345,26 +517,29 @@ mod tests {
         });
         let response = handle_request(request.to_string().as_bytes());
         assert_eq!(response["ok"], serde_json::json!(true));
-        let dir = path.parent().unwrap();
-        // 只看本测试目标对应的临时文件（.atomic.md.markcraft-*）：
-        // 并行测试共享目录时，其他测试的瞬时临时文件不应导致误报
-        let leftovers: Vec<_> = std::fs::read_dir(dir)
+        let leftovers: Vec<_> = std::fs::read_dir(&dir)
             .unwrap()
             .filter_map(|e| e.ok())
-            .filter(|e| e.file_name().to_string_lossy().contains(".atomic.md.markcraft-"))
+            .filter(|e| e.file_name().to_string_lossy().starts_with(".markcraft-"))
             .collect();
         assert!(leftovers.is_empty(), "不应残留临时文件");
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "atomic content");
-        std::fs::remove_file(&path).ok();
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
     fn rejects_malformed_json_and_missing_fields() {
         assert_eq!(handle_request(b"not json")["ok"], serde_json::json!(false));
         let no_path = serde_json::json!({ "content": "x" });
-        assert_eq!(handle_request(no_path.to_string().as_bytes())["ok"], serde_json::json!(false));
+        assert_eq!(
+            handle_request(no_path.to_string().as_bytes())["ok"],
+            serde_json::json!(false)
+        );
         let no_content = serde_json::json!({ "path": "/tmp/a.md" });
-        assert_eq!(handle_request(no_content.to_string().as_bytes())["ok"], serde_json::json!(false));
+        assert_eq!(
+            handle_request(no_content.to_string().as_bytes())["ok"],
+            serde_json::json!(false)
+        );
     }
 
     #[test]

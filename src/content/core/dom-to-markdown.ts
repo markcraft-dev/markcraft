@@ -16,12 +16,12 @@ interface SerializedNode {
 }
 
 // MarkCraft 注入的 UI 辅助元素，序列化时整体剔除
-// （.mdr-code-header 的语言标签文本不应混入保存结果）
+// （含标题悬停锚点 .mdr-heading-anchor，防止保存时把标题污染为 `# []()Title`）
 const UI_HELPER_SELECTOR =
-  '.mdr-code-copy-btn, .mdr-image-wrapper button, .mdr-in-place-toolbar, .mdr-code-header'
+  '.mdr-heading-anchor, .mdr-code-copy-btn, .mdr-in-place-toolbar, .mdr-code-header, .mdr-mermaid-header'
 
 // 快照深度上限：真实文档的 DOM 嵌套远低于该值；恶意/病态页面超出后剪枝，
-// 使 WASM 与 JS 两条递归序列化路径都不会触发栈溢出（call stack exhausted）
+// 使 WASM 与 JS 两条序列化路径都不会触发栈溢出（call stack exhausted）
 const MAX_SNAPSHOT_DEPTH = 512
 let depthLimitWarned = false
 
@@ -30,6 +30,14 @@ let depthLimitWarned = false
  * 不包含任何 Markdown 转换规则。
  */
 function serializeNode(node: Node, depth = 0): SerializedNode | null {
+  // 深度检查必须位于 TEXT_NODE 之前，防止深度 512 元素的文本子节点达到 513 触发 WASM 拒绝
+  if (depth > MAX_SNAPSHOT_DEPTH) {
+    if (!depthLimitWarned) {
+      depthLimitWarned = true
+      console.warn('[MarkCraft] DOM snapshot depth limit reached; content beyond depth', MAX_SNAPSHOT_DEPTH, 'was skipped')
+    }
+    return null
+  }
   if (node.nodeType === Node.TEXT_NODE) {
     return { text: node.textContent || '' }
   }
@@ -38,13 +46,6 @@ function serializeNode(node: Node, depth = 0): SerializedNode | null {
   }
   const el = node as HTMLElement
   if (el.closest(UI_HELPER_SELECTOR)) {
-    return null
-  }
-  if (depth > MAX_SNAPSHOT_DEPTH) {
-    if (!depthLimitWarned) {
-      depthLimitWarned = true
-      console.warn('[MarkCraft] DOM snapshot depth limit reached; content beyond depth', MAX_SNAPSHOT_DEPTH, 'was skipped')
-    }
     return null
   }
   const attrs: Record<string, string> = {}
@@ -118,7 +119,15 @@ function makeFence(run: number, minLen: number): string {
 function escapeText(text: string, insideLink: boolean): string {
   let out = ''
   for (const ch of text) {
-    if (ch === '*' || ch === '_' || ch === '#' || ch === '[' || (ch === ']' && insideLink)) {
+    if (
+      ch === '\\' ||
+      ch === '`' ||
+      ch === '*' ||
+      ch === '_' ||
+      ch === '#' ||
+      ch === '[' ||
+      (ch === ']' && insideLink)
+    ) {
       out += `\\${ch}`
     } else {
       out += ch
@@ -127,12 +136,34 @@ function escapeText(text: string, insideLink: boolean): string {
   return out
 }
 
-/** 链接/图片地址里的括号会被当作地址终点之外的结构字符，转义为百分号编码。 */
+/** 链接/图片地址里的括号与空格转义为百分号编码。 */
 function escapeLinkUrl(url: string): string {
-  return url.replace(/\(/g, '%28').replace(/\)/g, '%29')
+  return url.replace(/\(/g, '%28').replace(/\)/g, '%29').replace(/ /g, '%20')
+}
+
+/** 仅在当前 `<li>` 自身内容范围内查找任务复选框，不越过嵌套 ul/ol/li/table。 */
+function findOwnTaskCheckbox(li: Element): HTMLInputElement | null {
+  const stack: Element[] = Array.from(li.children).reverse()
+  while (stack.length > 0) {
+    const node = stack.pop()!
+    const tag = node.tagName.toLowerCase()
+    if (tag === 'ul' || tag === 'ol' || tag === 'li' || tag === 'table') continue
+    if (tag === 'input' && (node.getAttribute('type') || '').toLowerCase() === 'checkbox') {
+      return node as HTMLInputElement
+    }
+    if (tag === 'p' || tag === 'label' || tag === 'span' || tag === 'div') {
+      for (let i = node.children.length - 1; i >= 0; i -= 1) {
+        stack.push(node.children[i])
+      }
+    }
+  }
+  return null
 }
 
 function nodeToMarkdown(node: Node, depth: number, insideTable: boolean, insideLink: boolean = false): string {
+  if (depth > MAX_SNAPSHOT_DEPTH) {
+    return ''
+  }
   if (node.nodeType === Node.TEXT_NODE) {
     return escapeText(node.textContent || '', insideLink)
   }
@@ -147,17 +178,23 @@ function nodeToMarkdown(node: Node, depth: number, insideTable: boolean, insideL
   // Handle KaTeX formulas
   if (el.classList.contains('katex') || el.classList.contains('katex-display')) {
     const texAnnotation = el.querySelector('annotation[encoding="application/x-tex"]')
-    if (texAnnotation && texAnnotation.textContent) {
+    const tex = texAnnotation?.textContent?.trim()
+    if (tex) {
       const isDisplay = el.classList.contains('katex-display') || el.parentElement?.classList.contains('katex-display')
-      return isDisplay ? `\n$$\n${texAnnotation.textContent.trim()}\n$$\n` : `$${texAnnotation.textContent.trim()}$`
+      return isDisplay ? `\n$$\n${tex}\n$$\n` : `$${tex}$`
     }
   }
 
   // Handle Mermaid diagrams
-  if (el.classList.contains('mermaid') || el.getAttribute('data-mermaid')) {
+  if (el.classList.contains('mermaid') || el.hasAttribute('data-mermaid')) {
     const code = (el.getAttribute('data-mermaid-source') || el.textContent || '').trim()
     const fence = makeFence(longestBacktickRun(code) + 1, 3)
     return `\n${fence}mermaid\n${code}\n${fence}\n`
+  }
+
+  // [TOC] 目录容器还原回 [TOC]
+  if (el.classList.contains('mdr-toc')) {
+    return '\n[TOC]\n'
   }
 
   // Handle GitHub Alerts / Callouts
@@ -171,7 +208,7 @@ function nodeToMarkdown(node: Node, depth: number, insideTable: boolean, insideL
     const titleEl = el.querySelector('.markdown-alert-title')
     if (titleEl) titleEl.remove()
 
-    const innerContent = getChildrenMarkdown(el, depth, insideTable, insideLink).trim()
+    const innerContent = getChildrenMarkdown(el, depth + 1, insideTable, insideLink).trim()
     const lines = innerContent.split('\n').map((l) => `> ${l}`).join('\n')
     return `\n> [!${alertType}]\n${lines}\n`
   }
@@ -180,15 +217,17 @@ function nodeToMarkdown(node: Node, depth: number, insideTable: boolean, insideL
   if (tag === 'pre') {
     const mermaidInside = el.querySelector('.mermaid, [data-mermaid]')
     if (mermaidInside) {
-      return nodeToMarkdown(mermaidInside, depth, insideTable)
+      return nodeToMarkdown(mermaidInside, depth + 1, insideTable)
     }
     const codeEl = el.querySelector('code') || el
     let lang = ''
-    codeEl.classList.forEach((cls) => {
-      if (cls.startsWith('language-')) lang = cls.replace('language-', '')
-    })
+    for (const cls of Array.from(codeEl.classList)) {
+      if (cls.startsWith('language-')) {
+        lang = cls.slice('language-'.length)
+        break
+      }
+    }
     const rawCode = (codeEl.textContent || '').replace(/\n+$/, '')
-    // 内容含 ``` 时三反引号围栏会被提前闭合，按内容选择更长的围栏
     const fence = makeFence(longestBacktickRun(rawCode) + 1, 3)
     return `\n${fence}${lang}\n${rawCode}\n${fence}\n`
   }
@@ -196,9 +235,13 @@ function nodeToMarkdown(node: Node, depth: number, insideTable: boolean, insideL
   // Handle Inline Code
   if (tag === 'code' && el.parentElement?.tagName.toLowerCase() !== 'pre') {
     const content = el.textContent || ''
+    if (!content) return ''
     const fence = makeFence(longestBacktickRun(content) + 1, 1)
-    // 内容以反引号开头/结尾（或为空）时按 CommonMark 用空格与围栏分隔
-    const pad = !content || content.startsWith('`') || content.endsWith('`') ? ' ' : ''
+    const needsPad =
+      content.startsWith('`') ||
+      content.endsWith('`') ||
+      (content.startsWith(' ') && content.endsWith(' ') && /[^ ]/.test(content))
+    const pad = needsPad ? ' ' : ''
     return `${fence}${pad}${content}${pad}${fence}`
   }
 
@@ -206,39 +249,52 @@ function nodeToMarkdown(node: Node, depth: number, insideTable: boolean, insideL
   if (/^h[1-9]$/.test(tag)) {
     const level = Math.min(parseInt(tag[1], 10), 6)
     const prefix = '#'.repeat(level)
-    return `\n${prefix} ${getChildrenMarkdown(el, depth, insideTable, insideLink).trim()}\n`
+    return `\n${prefix} ${getChildrenMarkdown(el, depth + 1, insideTable, insideLink).trim()}\n`
   }
 
-  // Handle Paragraphs & Divs
-  if (tag === 'p') {
-    return `\n${getChildrenMarkdown(el, depth, insideTable, insideLink).trim()}\n`
+  // Handle Paragraphs & contenteditable Divs
+  if (
+    tag === 'p' ||
+    (tag === 'div' &&
+      !el.classList.contains('mdr-code-wrapper') &&
+      !el.classList.contains('mdr-mermaid-block'))
+  ) {
+    return `\n${getChildrenMarkdown(el, depth + 1, insideTable, insideLink).trim()}\n`
   }
 
   if (tag === 'blockquote') {
-    const inner = getChildrenMarkdown(el, depth, insideTable, insideLink).trim()
+    const inner = getChildrenMarkdown(el, depth + 1, insideTable, insideLink).trim()
     const lines = inner.split('\n').map((l) => `> ${l}`).join('\n')
     return `\n${lines}\n`
   }
 
-  // Handle Strong / Bold
+  // Handle inline emphasis & extensions
   if (tag === 'strong' || tag === 'b') {
-    return `**${getChildrenMarkdown(el, depth, insideTable, insideLink)}**`
+    return `**${getChildrenMarkdown(el, depth + 1, insideTable, insideLink)}**`
   }
-
-  // Handle Emphasis / Italic
   if (tag === 'em' || tag === 'i') {
-    return `*${getChildrenMarkdown(el, depth, insideTable, insideLink)}*`
+    return `*${getChildrenMarkdown(el, depth + 1, insideTable, insideLink)}*`
   }
-
-  // Handle Strikethrough
   if (tag === 'del' || tag === 's' || tag === 'strike') {
-    return `~~${getChildrenMarkdown(el, depth, insideTable, insideLink)}~~`
+    return `~~${getChildrenMarkdown(el, depth + 1, insideTable, insideLink)}~~`
+  }
+  if (tag === 'sub') {
+    return `~${getChildrenMarkdown(el, depth + 1, insideTable, insideLink)}~`
+  }
+  if (tag === 'sup') {
+    return `^${getChildrenMarkdown(el, depth + 1, insideTable, insideLink)}^`
+  }
+  if (tag === 'mark') {
+    return `==${getChildrenMarkdown(el, depth + 1, insideTable, insideLink)}==`
+  }
+  if (tag === 'ins') {
+    return `++${getChildrenMarkdown(el, depth + 1, insideTable, insideLink)}++`
   }
 
   // Handle Links：地址括号转义，链接文本内的 `]` 转义
   if (tag === 'a') {
     const href = escapeLinkUrl(el.getAttribute('href') || '')
-    const text = getChildrenMarkdown(el, depth, insideTable, true)
+    const text = getChildrenMarkdown(el, depth + 1, insideTable, true)
     return `[${text}](${href})`
   }
 
@@ -249,14 +305,13 @@ function nodeToMarkdown(node: Node, depth: number, insideTable: boolean, insideL
     return `![${alt}](${src})`
   }
 
-  // Handle Lists（无序/有序/任务列表）：任务项同样按子节点序列化
-  //（保留行内格式与嵌套结构），续行按标记宽度缩进保证层级语义不变
+  // Handle Lists（无序/有序/任务列表）
   if (tag === 'ul' || tag === 'ol') {
     const startAttr = Number.parseInt(el.getAttribute('start') || '', 10)
     const start = tag === 'ol' && !Number.isNaN(startAttr) ? startAttr : 1
     const items = Array.from(el.children).filter((c) => c.tagName.toLowerCase() === 'li')
     const md = items.map((li, idx) => {
-      const task = li.querySelector('input[type="checkbox"]') as HTMLInputElement | null
+      const task = findOwnTaskCheckbox(li)
       const marker = task
         ? `- [${task.checked ? 'x' : ' '}] `
         : tag === 'ol'
@@ -264,7 +319,6 @@ function nodeToMarkdown(node: Node, depth: number, insideTable: boolean, insideL
           : '- '
       const inner = getChildrenMarkdown(li, depth + 1, insideTable, insideLink).trim()
       const pad = ' '.repeat(marker.length)
-      // 首行紧跟标记无需缩进，续行（嵌套列表等）按标记宽度缩进保持层级
       const indented = inner
         .split('\n')
         .map((line, i) => (i === 0 || !line ? line : pad + line))
@@ -277,27 +331,24 @@ function nodeToMarkdown(node: Node, depth: number, insideTable: boolean, insideL
   // Handle Tables
   if (tag === 'table') {
     if (insideTable) {
-      // 嵌套表格降级为纯文本：GFM 单元格内无法承载块级表格，
-      // 递归序列化会把内层行/分隔行混入外层，破坏列结构
       return el.textContent || ''
     }
-    return `\n${serializeTable(el)}\n`
+    return `\n${serializeTable(el, depth + 1)}\n`
   }
 
-  // Handle Horizontal Rule
   if (tag === 'hr') {
     return `\n---\n`
   }
 
-  // Line breaks
   if (tag === 'br') {
     return '\n'
   }
 
-  return getChildrenMarkdown(el, depth, insideTable, insideLink)
+  return getChildrenMarkdown(el, depth + 1, insideTable, insideLink)
 }
 
 function getChildrenMarkdown(el: Node, depth: number, insideTable: boolean, insideLink: boolean = false): string {
+  if (depth > MAX_SNAPSHOT_DEPTH) return ''
   let res = ''
   el.childNodes.forEach((child) => {
     res += nodeToMarkdown(child, depth, insideTable, insideLink)
@@ -305,9 +356,7 @@ function getChildrenMarkdown(el: Node, depth: number, insideTable: boolean, insi
   return res
 }
 
-function serializeTable(table: HTMLElement): string {
-  // 行收集仅限当前表格的直接结构（thead/tbody/tfoot > tr 或无分节的 table > tr）；
-  // 之前的 querySelectorAll('tr') 会把嵌套表格的行误并入外层
+function serializeTable(table: HTMLElement, depth: number): string {
   const rows = Array.from(
     table.querySelectorAll(':scope > thead > tr, :scope > tbody > tr, :scope > tfoot > tr, :scope > tr')
   )
@@ -315,12 +364,11 @@ function serializeTable(table: HTMLElement): string {
 
   const tableData: string[][] = []
   rows.forEach((row) => {
-    // 单趟按文档序收集本行直接子级的 th/td：先 th 后 td 的两趟收集会重排混排行
     const cells = Array.from(row.children).filter(
       (c) => c.tagName.toLowerCase() === 'th' || c.tagName.toLowerCase() === 'td'
     )
     tableData.push(cells.map((c) => (
-      getChildrenMarkdown(c, 0, true)
+      getChildrenMarkdown(c, depth + 1, true)
         .trim()
         .split('\n')
         .map((l) => l.trim())
@@ -333,6 +381,7 @@ function serializeTable(table: HTMLElement): string {
   if (tableData.length === 0) return ''
 
   const maxCols = Math.max(...tableData.map((r) => r.length))
+  if (maxCols === 0) return ''
   const headerRow = tableData[0]
   while (headerRow.length < maxCols) headerRow.push('')
 

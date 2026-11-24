@@ -42,9 +42,9 @@ const TITLE_WEIGHT = 5
 const BODY_WEIGHT = 1
 const SNIPPET_RADIUS = 60
 
+/** 排除 CJK 标点/全角空格 0x3000..=0x303F（与 Rust `fulltext.rs` 保持一致）。 */
 function isCjk(code: number): boolean {
   return (
-    (code >= 0x3000 && code <= 0x303f) ||
     (code >= 0x3040 && code <= 0x30ff) ||
     (code >= 0x3400 && code <= 0x4dbf) ||
     (code >= 0x4e00 && code <= 0x9fff) ||
@@ -57,21 +57,28 @@ function isLatinToken(token: string): boolean {
   return token.length > 0 && /^[a-z0-9]+$/.test(token)
 }
 
-/** 分词（与 Rust `tokenize` 同规则）：CJK 按字，拉丁/数字按连续串，全小写。 */
+function toAsciiLowerChar(ch: string): string | null {
+  const code = ch.charCodeAt(0)
+  if ((code >= 97 && code <= 122) || (code >= 48 && code <= 57)) return ch
+  if (code >= 65 && code <= 90) return String.fromCharCode(code + 32)
+  return null
+}
+
+/** 分词（与 Rust `tokenize` 同规则）：按原始码位遍历，仅对 ASCII 做 1:1 小写，杜绝 `İ` 等展开漂移。 */
 export function tokenizeFulltext(text: string): string[] {
   const tokens: string[] = []
   let latin = ''
-  const lower = text.toLowerCase()
-  for (const ch of lower) {
-    const code = ch.codePointAt(0) ?? 0
-    if ((ch >= 'a' && ch <= 'z') || (ch >= '0' && ch <= '9')) {
-      latin += ch
+  for (const ch of text) {
+    const ascii = ch.length === 1 ? toAsciiLowerChar(ch) : null
+    if (ascii !== null) {
+      latin += ascii
       continue
     }
     if (latin) {
       tokens.push(latin)
       latin = ''
     }
+    const code = ch.codePointAt(0) ?? 0
     if (isCjk(code)) tokens.push(ch)
   }
   if (latin) tokens.push(latin)
@@ -83,16 +90,17 @@ function tokenizeWithSpans(text: string): Array<[string, number, number]> {
   let latin = ''
   let latinStart = 0
   let idx = 0
-  for (const ch of text.toLowerCase()) {
-    const code = ch.codePointAt(0) ?? 0
-    if ((ch >= 'a' && ch <= 'z') || (ch >= '0' && ch <= '9')) {
+  for (const ch of text) {
+    const ascii = ch.length === 1 ? toAsciiLowerChar(ch) : null
+    if (ascii !== null) {
       if (!latin) latinStart = idx
-      latin += ch
+      latin += ascii
     } else {
       if (latin) {
         spans.push([latin, latinStart, idx])
         latin = ''
       }
+      const code = ch.codePointAt(0) ?? 0
       if (isCjk(code)) spans.push([ch, idx, idx + 1])
     }
     idx += 1
@@ -121,15 +129,23 @@ function fallbackBuild(docs: IndexedDoc[]): void {
     const bodyCounts = new Map<string, number>()
     for (const t of tokenizeFulltext(doc.body)) bodyCounts.set(t, (bodyCounts.get(t) ?? 0) + 1)
     for (const [token, count] of titleCounts) {
-      const list = fallbackPostings.get(token) ?? []
+      let list = fallbackPostings.get(token)
+      if (!list) {
+        list = []
+        fallbackPostings.set(token, list)
+      }
       list.push({ doc: docIdx, title: count, body: 0 })
-      fallbackPostings.set(token, list)
     }
     for (const [token, count] of bodyCounts) {
-      const list = fallbackPostings.get(token)
-      const hit = list?.find((p) => p.doc === docIdx)
-      if (hit) hit.body = count
-      else fallbackPostings.set(token, [...(list ?? []), { doc: docIdx, title: 0, body: count }])
+      let list = fallbackPostings.get(token)
+      const last = list && list.length > 0 ? list[list.length - 1] : undefined
+      if (last && last.doc === docIdx) {
+        last.body = count
+      } else if (list) {
+        list.push({ doc: docIdx, title: 0, body: count })
+      } else {
+        fallbackPostings.set(token, [{ doc: docIdx, title: 0, body: count }])
+      }
     }
   })
 }
@@ -154,8 +170,9 @@ function fallbackSnippet(docIdx: number, queryTokens: string[]): { snippet: stri
   if (spans.length === 0) {
     return { snippet: chars.slice(0, SNIPPET_RADIUS).join(''), highlights: [] }
   }
-  const winStart = Math.max(0, spans[0][0] - SNIPPET_RADIUS)
-  const winEnd = Math.min(chars.length, spans[0][0] + SNIPPET_RADIUS)
+  const firstStart = Math.min(spans[0][0], chars.length)
+  const winStart = Math.max(0, firstStart - SNIPPET_RADIUS)
+  const winEnd = Math.min(chars.length, firstStart + SNIPPET_RADIUS)
   const highlights: Array<[number, number]> = []
   for (const [s, e] of spans) {
     if (e <= winStart || s >= winEnd) continue
@@ -169,26 +186,35 @@ function fallbackSearch(query: string, limit: number): FulltextHit[] {
   if (tokens.length === 0) return []
   const unique = [...new Set(tokens)]
   const scores = new Map<number, number>()
-  const add = (q: string, onlyLonger: boolean) => {
-    for (const [token, list] of fallbackPostings) {
-      const exact = token === q
-      if (!exact && !(onlyLonger && isLatinToken(q) && token.length > q.length && token.startsWith(q))) {
-        continue
-      }
-      if (exact && onlyLonger) continue
-      for (const p of list) {
-        scores.set(p.doc, (scores.get(p.doc) ?? 0) + p.title * TITLE_WEIGHT + p.body * BODY_WEIGHT)
-      }
+  const scoredKeys = new Set<string>()
+  const scoreList = (key: string, list: FallbackPosting[]) => {
+    if (scoredKeys.has(key)) return
+    scoredKeys.add(key)
+    for (const p of list) {
+      scores.set(p.doc, (scores.get(p.doc) ?? 0) + p.title * TITLE_WEIGHT + p.body * BODY_WEIGHT)
     }
   }
   for (const q of unique) {
-    add(q, false)
-    if (isLatinToken(q)) add(q, true)
+    const exactList = fallbackPostings.get(q)
+    if (exactList) scoreList(q, exactList)
+    if (isLatinToken(q)) {
+      for (const [token, list] of fallbackPostings) {
+        if (token.length > q.length && token.startsWith(q)) {
+          scoreList(token, list)
+        }
+      }
+    }
   }
+  const safeLimit = Math.min(Math.max(1, Math.trunc(limit) || FULLTEXT_LIMIT), 50)
   return [...scores.entries()]
     .filter(([, s]) => s > 0)
-    .sort((a, b) => b[1] - a[1] || fallbackDocs[a[0]].href.localeCompare(fallbackDocs[b[0]].href))
-    .slice(0, Math.min(Math.max(1, limit), 50))
+    .sort((a, b) => {
+      if (b[1] !== a[1]) return b[1] - a[1]
+      const ha = fallbackDocs[a[0]].href
+      const hb = fallbackDocs[b[0]].href
+      return ha < hb ? -1 : ha > hb ? 1 : 0
+    })
+    .slice(0, safeLimit)
     .map(([docIdx, score]) => {
       const { snippet, highlights } = fallbackSnippet(docIdx, tokens)
       return { href: fallbackDocs[docIdx].href, title: fallbackDocs[docIdx].title, snippet, highlights, score }
@@ -227,12 +253,33 @@ export function renderSnippetHtml(snippet: string, highlights: Array<[number, nu
 // ---------- 索引编排（抓取 → 建索引 → 查询） ----------
 
 let cachedSignature = ''
+let inFlightSignature = ''
 let cachedDocs: IndexedDoc[] = []
 let cachedTotal = 0
 let cachedIndexed = 0
 let indexState: FulltextState = 'idle'
 let indexFlight: Promise<FulltextStatus> | null = null
 let wasmAvailable: boolean | null = null
+const progressListeners = new Set<(status: FulltextStatus) => void>()
+
+function emitProgress(): void {
+  const snap = getFulltextStatus()
+  progressListeners.forEach((fn) => {
+    try {
+      fn(snap)
+    } catch {
+      // ignore listener error
+    }
+  })
+}
+
+/** 文档内容被保存或外部变更时使当前索引失效，下次检索自动重建以命中最新正文。 */
+export function invalidateFulltextIndex(): void {
+  cachedSignature = ''
+  if (!indexFlight && indexState === 'ready') {
+    indexState = 'idle'
+  }
+}
 
 export function isFulltextSupported(): boolean {
   return window.location.protocol === 'file:'
@@ -277,31 +324,69 @@ async function mapPool<T, R>(items: T[], limit: number, fn: (item: T, idx: numbe
 
 /**
  * 确保全文索引就绪：工作区签名不变则直接复用；否则经 bg-fetch 拉取正文
- * （WASM 常驻索引优先，不可用则 JS 回退索引）。并发单 flight，重复调用复用。
+ * （WASM 常驻索引优先，不可用则 JS 回退索引）。并发安全：若索引期间工作区变更，
+ * 当前 flight 结束后自动衔接重建，且不污染进行中的进度计数。
  */
-export function ensureFulltextIndex(files: TreeNodeItem[]): Promise<FulltextStatus> {
+export function ensureFulltextIndex(
+  files: TreeNodeItem[],
+  onProgress?: (status: FulltextStatus) => void
+): Promise<FulltextStatus> {
+  if (onProgress) progressListeners.add(onProgress)
+  const cleanup = () => {
+    if (onProgress) progressListeners.delete(onProgress)
+  }
+
   if (!isFulltextSupported()) {
     indexState = 'unsupported'
-    return Promise.resolve(getFulltextStatus())
+    const st = getFulltextStatus()
+    onProgress?.(st)
+    cleanup()
+    return Promise.resolve(st)
   }
   const entries = flattenFileEntries(files)
+  const signature = entries.map((e) => e.href).sort().join('\n')
+
+  if (indexFlight) {
+    // 已有建索引在途：不覆写 cachedTotal/indexState；若工作区变化则在结束后串联重建
+    const prevFlight = indexFlight
+    if (signature !== inFlightSignature) {
+      return prevFlight.then(() => {
+        cleanup()
+        return ensureFulltextIndex(files, onProgress)
+      })
+    }
+    onProgress?.(getFulltextStatus())
+    return prevFlight.finally(cleanup)
+  }
+
   cachedTotal = entries.length
   if (entries.length === 0) {
+    cachedIndexed = 0
+    cachedSignature = ''
     indexState = 'empty'
-    return Promise.resolve(getFulltextStatus())
+    const st = getFulltextStatus()
+    onProgress?.(st)
+    cleanup()
+    return Promise.resolve(st)
   }
-  const signature = entries.map((e) => e.href).sort().join('\n')
   if (signature === cachedSignature && indexState === 'ready') {
-    return Promise.resolve(getFulltextStatus())
+    const st = getFulltextStatus()
+    onProgress?.(st)
+    cleanup()
+    return Promise.resolve(st)
   }
-  if (indexFlight) return indexFlight
+
   indexState = 'indexing'
   cachedIndexed = 0
+  inFlightSignature = signature
+  emitProgress()
+
   indexFlight = (async (): Promise<FulltextStatus> => {
     try {
       const bodies = await mapPool(entries, FETCH_CONCURRENCY, async (entry) => {
         const text = await fetchDocContent(entry.href)
         cachedIndexed += 1
+        emitProgress()
         return text ?? ''
       })
       const docs: IndexedDoc[] = entries.map((entry, i) => ({
@@ -326,22 +411,29 @@ export function ensureFulltextIndex(files: TreeNodeItem[]): Promise<FulltextStat
         wasmAvailable = false
         fallbackBuild(docs)
         built = docs.length
+      } else {
+        // 清理旧 JS 回退表，保留 cachedDocs 供运行期 WASM 意外失败时惰性重建
+        fallbackDocs = []
+        fallbackPostings = new Map()
       }
       cachedDocs = docs
       cachedSignature = signature
       cachedIndexed = built
       indexState = 'ready'
+      emitProgress()
       return getFulltextStatus()
     } catch (e) {
       console.warn('[MarkCraft] fulltext index build failed:', e)
       cachedSignature = ''
       indexState = 'idle'
+      emitProgress()
       return getFulltextStatus()
     } finally {
       indexFlight = null
+      inFlightSignature = ''
     }
   })()
-  return indexFlight
+  return indexFlight.finally(cleanup)
 }
 
 export interface FulltextSearchResult {
@@ -358,36 +450,27 @@ export async function searchFulltext(query: string, limit = FULLTEXT_LIMIT): Pro
   if (indexState !== 'ready' || !query.trim()) {
     return { hits: [], elapsedMs: 0, viaWasm: wasmAvailable === true }
   }
+  const safeLimit = Math.min(Math.max(1, Math.trunc(limit) || FULLTEXT_LIMIT), 50)
   if (wasmAvailable) {
     try {
       const analyzer = await loadAnalyzer()
-      const raw = analyzer!.fulltext_search(query, limit)
-      if (Array.isArray(raw)) {
-        return {
-          hits: raw as FulltextHit[],
-          elapsedMs: performance.now() - started,
-          viaWasm: true
+      if (analyzer && typeof analyzer.fulltext_search === 'function') {
+        const raw = analyzer.fulltext_search(query, safeLimit)
+        if (Array.isArray(raw)) {
+          return {
+            hits: raw as FulltextHit[],
+            elapsedMs: performance.now() - started,
+            viaWasm: true
+          }
         }
       }
     } catch {
-      // 掉入 JS 回退
+      wasmAvailable = false
     }
   }
-  return { hits: fallbackSearch(query, limit), elapsedMs: performance.now() - started, viaWasm: false }
-}
-
-/** 测试/调试用：清空缓存索引（不碰 WASM 常驻态，下次 ensure 重建）。 */
-export function resetFulltextIndexForTest(): void {
-  cachedSignature = ''
-  cachedDocs = []
-  cachedTotal = 0
-  cachedIndexed = 0
-  indexState = 'idle'
-  indexFlight = null
-  wasmAvailable = null
-  fallbackBuild([])
-}
-
-export function getCachedFulltextDocs(): IndexedDoc[] {
-  return cachedDocs
+  // WASM 查询期异常时惰性构建 JS 回退索引，避免对空表检索静默返回 0 命中
+  if (fallbackDocs.length === 0 && cachedDocs.length > 0) {
+    fallbackBuild(cachedDocs)
+  }
+  return { hits: fallbackSearch(query, safeLimit), elapsedMs: performance.now() - started, viaWasm: false }
 }

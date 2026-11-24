@@ -1,5 +1,7 @@
 //! 快捷搜索面板：文件树扁平化、标题条目映射与查询过滤。
 
+use std::rc::Rc;
+
 use serde::{Deserialize, Serialize};
 
 /// 空查询时展示的推荐条目上限（与 JS 版 `slice(0, 12)` 对齐）。
@@ -72,71 +74,69 @@ fn heading_result(heading: &PaletteHeading) -> PaletteResult {
     }
 }
 
-fn flatten_files(nodes: &[PaletteFileNode], path: &str, out: &mut Vec<PaletteResult>) {
-    for node in nodes {
-        if node.is_folder {
-            if let Some(children) = &node.children {
-                let sub = format!("{path}{}/", node.content);
-                flatten_files(children, &sub, out);
-            }
-            continue;
-        }
-        out.push(file_result(node, path));
-    }
-}
-
-fn heading_items(headings: &[PaletteHeading]) -> Vec<PaletteResult> {
-    headings.iter().map(heading_result).collect()
-}
-
 /// 汇总文件与标题条目并按查询过滤；空查询返回推荐前缀，有关键词时做包含匹配。
+/// 全程使用显式栈迭代 DFS + 共享 Rc<str> 路径前缀，达到条目上限即早停，避免深目录递归爆栈与全树拷贝。
 pub fn search_palette(
     files: &[PaletteFileNode],
     headings: &[PaletteHeading],
     query: &str,
 ) -> Vec<PaletteResult> {
     let key = query.trim().to_lowercase();
-    if key.is_empty() {
-        // 空查询惰性展开：凑满推荐条数即停，不再全量扁平化大树
-        let mut combined: Vec<PaletteResult> = Vec::with_capacity(EMPTY_QUERY_LIMIT);
-        let mut stack: Vec<(&PaletteFileNode, String)> =
-            files.iter().rev().map(|n| (n, String::new())).collect();
-        while let Some((node, path)) = stack.pop() {
-            if combined.len() >= EMPTY_QUERY_LIMIT {
-                break;
-            }
-            if node.is_folder {
-                if let Some(children) = &node.children {
-                    let sub = format!("{path}{}/", node.content);
-                    stack.extend(children.iter().rev().map(|c| (c, sub.clone())));
-                }
-                continue;
-            }
-            combined.push(file_result(node, &path));
+    let limit = if key.is_empty() {
+        EMPTY_QUERY_LIMIT
+    } else {
+        FILTERED_LIMIT
+    };
+    let mut results: Vec<PaletteResult> = Vec::with_capacity(limit);
+    let root_path: Rc<str> = Rc::from("");
+    let mut stack: Vec<(&PaletteFileNode, Rc<str>)> = files
+        .iter()
+        .rev()
+        .map(|n| (n, Rc::clone(&root_path)))
+        .collect();
+
+    while let Some((node, path)) = stack.pop() {
+        if results.len() >= limit {
+            break;
         }
-        if combined.len() < EMPTY_QUERY_LIMIT {
-            for heading in headings.iter().take(EMPTY_QUERY_LIMIT - combined.len()) {
-                combined.push(heading_result(heading));
+        if node.is_folder {
+            if let Some(children) = &node.children {
+                let sub: Rc<str> = Rc::from(format!("{path}{}/", node.content));
+                stack.extend(children.iter().rev().map(|c| (c, Rc::clone(&sub))));
+            }
+            continue;
+        }
+        if key.is_empty() {
+            results.push(file_result(node, &path));
+        } else {
+            let clean_path = path.strip_suffix('/').unwrap_or(&path);
+            if node.content.to_lowercase().contains(&key)
+                || clean_path.to_lowercase().contains(&key)
+            {
+                results.push(file_result(node, &path));
             }
         }
-        return combined;
     }
 
-    let mut combined = Vec::new();
-    flatten_files(files, "", &mut combined);
-    combined.extend(heading_items(headings));
+    if results.len() < limit {
+        for heading in headings {
+            if results.len() >= limit {
+                break;
+            }
+            if key.is_empty() {
+                results.push(heading_result(heading));
+            } else {
+                let sub = format!("文章大纲 H{} 章节", heading.level);
+                if heading.content.to_lowercase().contains(&key)
+                    || sub.to_lowercase().contains(&key)
+                {
+                    results.push(heading_result(heading));
+                }
+            }
+        }
+    }
 
-    combined
-        .into_iter()
-        .filter(|item| {
-            item.title.to_lowercase().contains(&key)
-                || item
-                    .sub_path
-                    .as_ref()
-                    .is_some_and(|sub| sub.to_lowercase().contains(&key))
-        })
-        .take(FILTERED_LIMIT)
-        .collect()
+    results
 }
 
 #[cfg(test)]

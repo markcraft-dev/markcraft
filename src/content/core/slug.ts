@@ -30,7 +30,8 @@
  * always assign identical ids — shared `#slug` links stay valid.
  */
 
-const INVALID_CHARS = /[^\p{L}\p{M}\p{Nd}\p{Nl}\p{Pc}\- ]/gu
+// 与 Rust `slug.rs` 对齐：\p{N} 覆盖 Nd/Nl/No（匹配 Rust char::is_numeric()）
+const INVALID_CHARS = /[^\p{L}\p{M}\p{N}\p{Pc}\- ]/gu
 
 /** Step 1–5: base slug for one heading text (no uniqueness handling). */
 export function slugifyHeadingText(text: string): string {

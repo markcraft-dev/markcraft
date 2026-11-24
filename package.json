@@ -13,8 +13,9 @@
   "scripts": {
     "dev": "node scripts/build.mjs --watch",
     "build:wasm": "node scripts/build_wasm.mjs",
-    "build": "npm run build:wasm && node scripts/build.mjs",
-    "test:unit": "pnpm exec tsc src/content/core/doc-url.ts src/content/core/sanitize.ts src/content/core/slug.ts --target es2022 --module es2022 --outDir tests/.tmp --skipLibCheck && node --test tests/doc-url.test.mjs tests/export-sanitize.test.mjs tests/slug.test.mjs tests/render-sanitize.test.mjs"
+    "build": "node scripts/build_wasm.mjs && node scripts/build.mjs",
+    "typecheck": "tsc --noEmit",
+    "test:unit": "node -e \"import('node:fs').then(fs=>fs.rmSync('tests/.tmp',{recursive:true,force:true}))\" && tsc src/content/core/doc-url.ts src/content/core/sanitize.ts src/content/core/slug.ts src/content/core/native-save.ts --target es2022 --module es2022 --outDir tests/.tmp --skipLibCheck && node --test tests/doc-url.test.mjs tests/export-sanitize.test.mjs tests/slug.test.mjs tests/render-sanitize.test.mjs tests/native_save.test.mjs"
   },
   "dependencies": {
     "@mdit/plugin-alert": "^1.0.3",

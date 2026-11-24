@@ -29,6 +29,7 @@ jobs:
       - name: Set up Rust
         uses: dtolnay/rust-toolchain@stable
         with:
+          components: rustfmt, clippy
           targets: wasm32-unknown-unknown
 
       - name: Install wasm-pack
@@ -37,16 +38,31 @@ jobs:
       - name: Cache Rust build
         uses: Swatinem/rust-cache@v2
         with:
-          workspaces: wasm/markdown_analyzer
+          workspaces: |
+            wasm/markdown_analyzer
+            native-host/markcraft-file-writer
 
       - name: Install dependencies
         run: pnpm install --frozen-lockfile
 
       - name: Typecheck extension
-        run: pnpm exec tsc --noEmit
+        run: pnpm run typecheck
 
-      - name: Test native host
-        run: cargo test --manifest-path native-host/markcraft-file-writer/Cargo.toml
+      - name: Run unit tests
+        run: pnpm run test:unit
+
+      - name: Check Rust WASM analyzer
+        run: |
+          cargo fmt --manifest-path wasm/markdown_analyzer/Cargo.toml --all -- --check
+          cargo clippy --manifest-path wasm/markdown_analyzer/Cargo.toml --workspace --all-targets -- -D warnings
+          cargo clippy --manifest-path wasm/markdown_analyzer/Cargo.toml --target wasm32-unknown-unknown --lib -- -D warnings
+          cargo test --manifest-path wasm/markdown_analyzer/Cargo.toml
+
+      - name: Check native host
+        run: |
+          cargo fmt --manifest-path native-host/markcraft-file-writer/Cargo.toml --all -- --check
+          cargo clippy --manifest-path native-host/markcraft-file-writer/Cargo.toml --workspace --all-targets -- -D warnings
+          cargo test --manifest-path native-host/markcraft-file-writer/Cargo.toml
 
       - name: Build extension
         run: pnpm run build

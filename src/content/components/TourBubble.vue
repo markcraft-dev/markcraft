@@ -1,25 +1,24 @@
 <template>
-  <!-- Single full-screen mask UNDER the chrome (z-20): header/sidebars sit at
-    z-30/z-40 so every tour target stays crisp, while the z-less main content
-    dims + blurs. Misalignment-proof by construction — no holes to align.
-    Click = skip, uniformly. -->
+  <!-- 全屏点击跳过层（z-45）：有聚焦目标时由 tour-ring 外投影实现精准聚光灯，遮暗所有非目标区域（含侧边栏与顶栏） -->
   <div
-    class="fixed inset-0 z-20 bg-black/50 backdrop-blur-[2px]"
+    class="print:hidden fixed inset-0 z-45"
+    :class="ringBox ? 'bg-transparent' : 'bg-black/50'"
     aria-hidden="true"
     @click="$emit('skip')"
   ></div>
-  <!-- Highlight ring around the anchored target (z-50, never interactive) -->
+  <!-- Highlight ring & spotlight cutout around the anchored target (z-48, never interactive) -->
   <div
     v-if="ringBox"
-    class="fixed z-50 pointer-events-none tour-ring"
+    class="print:hidden fixed z-48 pointer-events-none tour-ring"
     :style="ringBoxStyle"
     aria-hidden="true"
   ></div>
   <div
-    class="fixed z-50 w-[min(420px,90vw)] rounded-2xl border border-white/10 bg-[#18181b] text-white shadow-2xl p-16px select-none"
+    data-tour-bubble
+    class="print:hidden fixed z-50 w-[min(420px,90vw)] rounded-2xl border border-white/10 bg-[#18181b] text-white shadow-2xl p-16px select-none"
     :style="bubbleStyle"
     role="dialog"
-    aria-label="MarkCraft tour"
+    aria-label="新手引导"
   >
     <div class="flex items-center justify-between mb-6px">
       <span class="text-12px font-semibold">{{ title }}</span>
@@ -34,15 +33,17 @@
       <div class="flex items-center gap-8px">
         <button
           v-if="!isFirst"
+          type="button"
           class="tour-btn bg-transparent text-white/70 hover:text-white"
           @click="$emit('prev')"
         >
           {{ prevLabel }}
         </button>
-        <button class="tour-btn bg-transparent text-white/70 hover:text-white" @click="$emit('skip')">
+        <button type="button" class="tour-btn bg-transparent text-white/70 hover:text-white" @click="$emit('skip')">
           {{ skipLabel }}
         </button>
         <button
+          type="button"
           class="tour-btn px-10px py-4px rounded-lg bg-white text-[#18181b] font-semibold hover:opacity-90"
           @click="$emit('next')"
         >
@@ -143,13 +144,14 @@ const bubbleStyle = computed<Record<string, string>>(() => {
     right: space.right >= w + GAP,
     left: space.left >= w + GAP
   }
-  // Max space wins; ties prefer left (right-edge targets open leftward),
-  // then below, above, right.
+  // 顶栏目标优先放在目标下方，避免气泡向左展开覆盖 TopHeader 导航栏
   type Side = 'below' | 'above' | 'left' | 'right'
   const order: Side[] = ['left', 'below', 'above', 'right']
   const fitting = order.filter((s) => fits[s])
   let side: Side
-  if (fitting.length > 0) {
+  if (a.y < 56 && fits.below) {
+    side = 'below'
+  } else if (fitting.length > 0) {
     const best = Math.max(...fitting.map((s) => space[s]))
     side = fitting.find((s) => space[s] === best) ?? 'below'
   } else {
@@ -230,7 +232,8 @@ const ringBoxStyle = computed<Record<string, string>>(() => {
 .tour-ring {
   border: 2px solid var(--primary-color);
   box-shadow:
-    0 0 0 4px color-mix(in srgb, var(--primary-color) 22%, transparent),
+    0 0 0 9999px rgba(0, 0, 0, 0.48),
+    0 0 0 4px color-mix(in srgb, var(--primary-color) 28%, transparent),
     0 0 22px color-mix(in srgb, var(--primary-color) 45%, transparent);
 }
 </style>

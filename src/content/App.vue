@@ -1,5 +1,5 @@
 <template>
-  <div class="mdr-app flex flex-col min-h-screen bg-[--bg-page] text-[--text-primary] transition-colors duration-150 relative">
+  <div class="mdr-app flex flex-col min-h-screen print:min-h-0 bg-[--bg-page] text-[--text-primary] transition-colors duration-150 relative">
     <!-- extension-style Top Navigation Header Bar (Unified Full-Width Bar) -->
     <TopHeader
       :theme="currentTheme"
@@ -14,8 +14,8 @@
       @toggle-left-side="leftSideOpen = !leftSideOpen"
       @toggle-right-side="rightSideOpen = !rightSideOpen"
       @toggle-theme="toggleTheme"
-      @open-settings="settingsVisible = true"
-      @open-search="searchVisible = true"
+      @open-settings="openSettingsModal"
+      @open-search="openSearchModal"
       @toggle-edit="toggleEditMode"
       @save="saveInPlace"
       @finish-edit="finishInPlaceEdit"
@@ -29,17 +29,19 @@
     />
 
     <!-- Main Workspace Layout with Left Sidebar, Central Content & Right Outline Card -->
-    <div class="flex-1 flex pt-44px relative min-h-screen">
-      <!-- Left Sidebar: Dedicated File Explorer -->
+    <div class="flex-1 flex pt-44px print:pt-0 relative min-h-screen print:min-h-0">
+      <!-- Left Sidebar: Dedicated File Explorer (v-show 避免 ⌘B 切换时反复卸载重拉目录) -->
       <Side
-        v-if="leftSideOpen && isLocal"
+        v-if="isLocal"
+        v-show="leftSideOpen"
         ref="sideRef"
         :is-local="isLocal"
         :width="leftSideWidth"
+        :active-href="currentActiveHref"
         @update:width="(w) => leftSideWidth = w"
-        @change-raw="handleContentChange"
-        @open-settings="settingsVisible = true"
-        @open-search="searchVisible = true"
+        @select-doc="(href) => switchToDocument(href)"
+        @open-settings="openSettingsModal"
+        @open-search="openSearchModal"
         @tree-loaded="(nodes) => folderTreeNodes = nodes"
       />
 
@@ -51,10 +53,10 @@
           marginRight: rightSideOpen ? `${rightSideWidth + 28}px` : '0'
         }"
       >
-        <div class="mdr-container mx-auto px-28px sm:px-44px py-36px max-w-[var(--content-max-width,900px)]">
-          <!-- Rendered Markdown HTML Reading & In-Place WYSIWYG Article -->
+        <div class="mdr-container mx-auto px-28px sm:px-44px py-36px print:px-0 print:py-0 max-w-[var(--content-max-width,900px)]">
+          <!-- Rendered Markdown HTML Reading & In-Place WYSIWYG Article (v-show 保留 Mermaid/大纲/代码复制增强) -->
           <article
-            v-if="!isRawView"
+            v-show="!isRawView"
             ref="contentRef"
             class="mdr-content transition-all"
             :class="{ 'mdr-in-place-editing': isEditMode }"
@@ -65,7 +67,7 @@
           ></article>
           <!-- R5 RAW source view: plain pre over the held raw markdown, no refetch -->
           <pre
-            v-else
+            v-show="isRawView"
             class="mdr-raw-view"
           >{{ rawMarkdownContent }}</pre>
         </div>
@@ -82,15 +84,15 @@
     </div>
 
     <!-- Bottom Right Floating Back to Top with Scroll Progress -->
-    <BackToTop />
+    <BackToTop :right-offset="rightSideOpen ? rightSideWidth + 32 : 28" />
 
-    <!-- R5 RAW toggle: floating pill, bottom-left to avoid the BackToTop corner -->
+    <!-- R5 RAW toggle: floating pill, dynamically offset when left sidebar is open -->
     <button
       v-if="!isEditMode"
-      class="fixed bottom-24px left-16px z-40 px-12px py-6px rounded-full text-11px font-mono font-semibold cursor-pointer border transition-opacity"
-      :class="isRawView
-        ? 'bg-[--primary-color] text-white border-transparent shadow-lg'
-        : 'bg-[--bg-subtle]/90 text-[--text-secondary] border-[--border-color] hover:text-[--text-primary] backdrop-blur'"
+      type="button"
+      class="mdr-raw-pill print:hidden fixed bottom-24px z-40 px-12px py-6px rounded-full text-11px font-mono font-semibold cursor-pointer border transition-[left,background-color,color,border-color] duration-200"
+      :class="isRawView ? 'mdr-raw-pill--active' : 'mdr-raw-pill--idle'"
+      :style="{ left: `${leftSideOpen && isLocal ? leftSideWidth + 16 : 16}px` }"
       :title="isRawView
         ? pickCopy('返回渲染视图 (⌘/Ctrl+Shift+M)', 'Back to rendered view (⌘/Ctrl+Shift+M)')
         : pickCopy('查看源码 (⌘/Ctrl+Shift+M)', 'View source (⌘/Ctrl+Shift+M)')"
@@ -118,17 +120,18 @@
     <!-- R2 save-back nudge: dialog-free native-host option, dismissible forever -->
     <transition name="toast-fade">
       <div
-        v-if="saveNudgeVisible"
-        class="fixed bottom-150px left-1/2 -translate-x-1/2 z-50 w-[min(460px,92vw)] px-14px py-10px rounded-xl bg-[#18181b] text-white text-12px shadow-2xl border border-white/10 flex items-center gap-10px"
+        v-if="saveNudgeVisible && !settingsVisible && !searchVisible"
+        class="print:hidden fixed bottom-72px left-1/2 -translate-x-1/2 z-45 w-[min(460px,92vw)] px-14px py-10px rounded-xl bg-[#18181b] text-white text-12px shadow-2xl border border-white/15 flex items-center gap-10px"
       >
         <span class="flex-1 leading-relaxed">{{ saveNudgeText }}</span>
         <a
-          class="flex-shrink-0 underline underline-offset-2 text-white/85 hover:text-white"
+          class="flex-shrink-0 underline underline-offset-2 text-white/90 hover:text-white"
           :href="NATIVE_HOST_README_URL"
           target="_blank"
           rel="noopener"
         >{{ pickCopy('查看说明', 'Docs') }}</a>
         <button
+          type="button"
           class="flex-shrink-0 px-8px py-3px rounded-lg bg-white/15 hover:bg-white/25 text-white text-11px cursor-pointer border-0"
           @click="dismissSaveNudge"
         >
@@ -137,7 +140,7 @@
       </div>
     </transition>
 
-    <!-- Centered Search Command Palette (Screenshot 3 - Cmd+K) -->
+    <!-- Centered Search Command Palette (Cmd+K) -->
     <SearchPaletteModal
       :visible="searchVisible"
       :files="folderTreeNodes"
@@ -152,7 +155,7 @@
     <SettingsModal
       :visible="settingsVisible"
       @close="settingsVisible = false"
-      @theme-changed="(t) => currentTheme = t"
+      @theme-changed="handleModalThemeChanged"
     />
 
     <!-- Image Lightbox Modal & Downloader -->
@@ -167,7 +170,7 @@
     <transition name="toast-fade">
       <div
         v-if="toastMessage"
-        class="fixed bottom-24px left-1/2 -translate-x-1/2 z-50 px-16px py-9px rounded-xl bg-[#18181b] text-white text-12px font-medium shadow-2xl border border-white/10 flex items-center gap-6px pointer-events-none"
+        class="print:hidden fixed bottom-24px left-1/2 -translate-x-1/2 z-80 px-16px py-9px rounded-xl bg-[#18181b] text-white text-12px font-medium shadow-2xl border border-white/15 flex items-center gap-6px pointer-events-none"
       >
         <span>{{ toastMessage }}</span>
       </div>
@@ -200,7 +203,7 @@ import {
 import { renderMarkdown, renderMermaidDiagrams, rerenderMermaidDiagrams } from './core/markdown'
 import { sanitizeHtml } from './core/sanitize'
 import { extractOutline } from './core/outline'
-import { applyTheme, applyCustomStyles } from './core/theme'
+import { applyTheme, applyCustomStyles, onEffectiveThemeChange } from './core/theme'
 import { enhanceContentBlocks, renderTocContainer } from './core/enhancements'
 import { copyAsRichText, exportAsStandaloneHtml, exportElementAsStandaloneHtml } from './core/export'
 import { domToMarkdown } from './core/dom-to-markdown'
@@ -215,6 +218,7 @@ import {
 import {
   buildSectionUrl,
   fetchDocContent,
+  isMarkdownDocHref,
   isSameDocument,
   parseDocUrl,
   syncDocUrl
@@ -222,6 +226,7 @@ import {
 import { startDocWatcher, type DocWatcherHandle, type DocWatcherSnapshot } from './core/doc-watcher'
 import { storeFileHandle, storeDirectoryHandle, trySilentSave, trySilentSaveViaDirectory, writeToFileHandle } from './core/file-handle-storage'
 import { tryNativeSave } from './core/native-save'
+import { invalidateFulltextIndex } from './core/search-index'
 import { useStorage, normalizeSettings } from '@/shared/storage'
 import type { OutlineItem, PageTheme, TreeNodeItem } from '@/shared/types'
 
@@ -230,7 +235,7 @@ const props = defineProps<{
 }>()
 
 const isLocal = ref(window.location.protocol === 'file:')
-const leftSideOpen = ref(true)
+const leftSideOpen = ref(window.innerWidth >= 960)
 const rightSideOpen = ref(window.innerWidth > 1200)
 const leftSideWidth = ref(260)
 const rightSideWidth = ref(250)
@@ -241,30 +246,50 @@ const settingsVisible = ref(false)
 const searchVisible = ref(false)
 const isEditMode = ref(false)
 const isDirty = ref(false)
+let editSeq = 0
+let isSaving = false
 const rawMarkdownContent = ref(props.initialContent)
 const renderedHtml = ref('')
 const currentActiveHref = ref(window.location.href)
 
-const currentDocTitle = computed(() => {
+function openSettingsModal() {
+  searchVisible.value = false
+  settingsVisible.value = true
+}
+
+function openSearchModal() {
+  settingsVisible.value = false
+  searchVisible.value = true
+}
+
+function safeDecode(value: string): string {
   try {
-    const url = currentActiveHref.value
-    const clean = url.split('?')[0].split('#')[0]
-    const file = clean.split('/').pop() || ''
-    return decodeURIComponent(file) || 'Markdown'
+    return decodeURIComponent(value)
   } catch {
-    return 'Markdown'
+    return value
   }
+}
+
+function cleanDocHref(href: string): string {
+  return href.split('#')[0].split('?')[0]
+}
+
+const currentDocTitle = computed(() => {
+  const clean = cleanDocHref(currentActiveHref.value)
+  const file = clean.split('/').pop() || ''
+  return safeDecode(file) || 'Markdown'
+})
+
+const currentDocBasename = computed(() => {
+  return currentDocTitle.value.replace(/\.(md|markdown|mdx|mkd|mdc)$/i, '') || 'document'
 })
 
 const currentDocFolder = computed(() => {
-  try {
-    const url = currentActiveHref.value
-    const clean = url.split('?')[0].split('#')[0]
-    const parts = clean.split('/')
-    if (parts.length >= 2) {
-      return decodeURIComponent(parts[parts.length - 2])
-    }
-  } catch {}
+  const clean = cleanDocHref(currentActiveHref.value)
+  const parts = clean.split('/')
+  if (parts.length >= 2) {
+    return safeDecode(parts[parts.length - 2])
+  }
   return ''
 })
 
@@ -274,31 +299,21 @@ function updateReadingProgress() {
   readingProgress.value = docHeight > 0 ? Math.min(100, Math.max(0, (scrollTop / docHeight) * 100)) : 0
 }
 
-// Window scroll handler: refresh the header progress and debounce-persist the
-// offset under the active document so each file keeps its own place.
-// The tour suppresses saves so highlighting bubbles never pollute memory.
-let suppressScrollSave = false
+// 滚动保存抑制计数器：Tour 与 restoreDocScroll 并发时互不覆盖
+let suppressScrollSaveCount = 0
 function handleWindowScroll() {
   updateReadingProgress()
-  if (!suppressScrollSave) {
+  if (suppressScrollSaveCount === 0) {
     scheduleSaveScrollPosition(currentActiveHref.value)
   }
 }
 
-// Scroll-switch epoch: bumped on every document switch so a superseded
-// switch neither persists nor restores scroll after a newer one took over.
-// `restorePendingHref` marks a document whose restore hasn't settled —
-// switching away from it must NOT flush the live viewport (which still shows
-// the previous document's offset) over its stored place.
 let scrollSwitchSeq = 0
 let restorePendingHref: string | null = null
 
-// Restore the remembered offset for `href` with async-height retries.
-// Unread documents (no saved offset) start at the top — this is the Bug1 fix:
-// without it an in-place doc switch keeps the previous document's offset.
-// `token` cancels stale restores when a newer switch supersedes this one.
 async function restoreDocScroll(href: string, token: number) {
   restorePendingHref = href
+  suppressScrollSaveCount += 1
   try {
     const saved = await loadScrollPosition(href)
     if (token !== scrollSwitchSeq) return
@@ -309,6 +324,7 @@ async function restoreDocScroll(href: string, token: number) {
     }
     if (token === scrollSwitchSeq) updateReadingProgress()
   } finally {
+    suppressScrollSaveCount = Math.max(0, suppressScrollSaveCount - 1)
     if (restorePendingHref === href) restorePendingHref = null
   }
 }
@@ -317,6 +333,7 @@ const sideRef = ref<InstanceType<typeof Side> | null>(null)
 const outlineData = ref<{ tree: OutlineItem[]; list: OutlineItem[] }>({ tree: [], list: [] })
 const folderTreeNodes = ref<TreeNodeItem[]>([])
 const toastMessage = ref('')
+let toastTimer: ReturnType<typeof setTimeout> | null = null
 
 // Lightbox state
 const lightboxVisible = ref(false)
@@ -324,33 +341,38 @@ const lightboxSrc = ref('')
 const lightboxAlt = ref('')
 
 function openLightbox(src: string, alt: string) {
-  if (isEditMode.value) return // Don't open lightbox during editing
+  if (isEditMode.value) return
   lightboxSrc.value = src
   lightboxAlt.value = alt
   lightboxVisible.value = true
 }
 
 const { settings, loadSettings, saveSettings } = useStorage()
+// 本地记录已生效的插件签名与实际深浅主题，避免因共享 settings 单例提前更新导致 storage.onChanged 误判为“未变化”
+let lastAppliedPluginSig = ''
+let lastAppliedEffectiveTheme = ''
 
-// 渲染序号守卫：快速连续切换文档时丢弃过期渲染的后处理（增强/大纲/图表），
-// 避免 Mermaid 等异步后处理跑在已被替换的 DOM 上
 let renderSeq = 0
 async function updateMarkdown(rawText: string) {
   const seq = ++renderSeq
   rawMarkdownContent.value = rawText
-  // R0/G1: every render passes through the sanitize chain before reaching
-  // v-html — untrusted markdown (<script>, on*, javascript:, @import) is
-  // neutralized while Mermaid/KaTeX structure, task-list inputs and heading
-  // ids are preserved (see reference/fixtures/xss.md EXPECTED).
+  lastAppliedPluginSig = JSON.stringify([...settings.value.mdPlugins].sort())
   renderedHtml.value = sanitizeHtml(renderMarkdown(rawText, settings.value.mdPlugins))
   await nextTick()
   if (seq !== renderSeq) return
 
   if (contentRef.value) {
-    // R8: hover anchors copy via doc-url so hash-route pages produce links
-    // to the shown document, not to the underlying page file.
-    enhanceContentBlocks(contentRef.value, openLightbox, (slug) =>
-      buildSectionUrl(currentActiveHref.value, slug)
+    enhanceContentBlocks(
+      contentRef.value,
+      openLightbox,
+      (slug) => buildSectionUrl(currentActiveHref.value, slug),
+      {
+        baseHref: cleanDocHref(currentActiveHref.value),
+        onAnchorClick: scrollToAnchor,
+        onDocLinkClick: (href, anchor) => {
+          void switchToDocument(href, undefined, { anchor })
+        }
+      }
     )
     await refreshOutline()
   }
@@ -359,53 +381,55 @@ async function updateMarkdown(rawText: string) {
   await renderMermaidDiagrams()
 }
 
-async function handleContentChange(newContent: string, newHref?: string, urlOpts?: { replace?: boolean }) {
+interface ContentChangeOptions {
+  replace?: boolean
+  skipUrlSync?: boolean
+  skipScrollRestore?: boolean
+  skipFlushOld?: boolean
+}
+
+async function handleContentChange(
+  newContent: string,
+  newHref?: string,
+  urlOpts?: ContentChangeOptions
+): Promise<boolean> {
   const oldHref = currentActiveHref.value
   const nextHref = newHref || oldHref
   const isSwitch = nextHref !== oldHref
   const mySwitch = isSwitch ? ++scrollSwitchSeq : scrollSwitchSeq
-  // Same-document re-render (e.g. settings change): keep the live offset —
-  // replacing v-html resets the DOM and may jump otherwise.
   const liveY = readCurrentScrollY()
   if (isSwitch) {
-    if (restorePendingHref !== oldHref) {
-      // Save-then-restore ordering: persist A's offset BEFORE it is replaced,
-      // otherwise A's place is lost and B inherits A's viewport (Bug1).
+    if (!urlOpts?.skipFlushOld && restorePendingHref !== oldHref) {
       flushScrollPosition(oldHref)
     }
-    // Else: the old document never settled (fast double-switch) — its live
-    // viewport still shows an even older document, so leave its stored
-    // offset untouched instead of poisoning it.
     currentActiveHref.value = nextHref
-    // Drop the stale progress immediately so the header doesn't show A's
-    // 100% while B is still rendering.
     readingProgress.value = 0
   }
   await updateMarkdown(newContent)
-  // A newer switch took over while rendering: it owns the viewport now.
-  if (mySwitch !== scrollSwitchSeq) return
+  if (mySwitch !== scrollSwitchSeq) return false
   if (isSwitch) {
-    // URL sync AFTER the new document is determined + rendered, BEFORE
-    // scroll restore (doc-first ordering): refresh / paste / share then
-    // reopen exactly this document, and scroll-memory restores its offset.
-    syncDocUrl(nextHref, urlOpts)
-    await restoreDocScroll(nextHref, mySwitch)
+    if (!urlOpts?.skipUrlSync) {
+      syncDocUrl(nextHref, { replace: urlOpts?.replace })
+    }
+    if (!urlOpts?.skipScrollRestore) {
+      await restoreDocScroll(nextHref, mySwitch)
+    }
   } else if (currentActiveHref.value === nextHref) {
     window.scrollTo(0, liveY)
     updateReadingProgress()
   }
+  return true
 }
 
 function showToast(msg: string) {
   toastMessage.value = msg
-  setTimeout(() => {
+  if (toastTimer !== null) clearTimeout(toastTimer)
+  toastTimer = setTimeout(() => {
+    toastTimer = null
     toastMessage.value = ''
   }, 2800)
 }
 
-// R5 RAW source toggle (MarkView parity): instant switch between the rendered
-// view and the `pre` source text. Reuses the already-held rawMarkdownContent
-// (zero refetch) and restores the same scroll-memory key after the DOM swap.
 const isRawView = ref(false)
 function toggleRawView() {
   if (isEditMode.value) {
@@ -517,16 +541,19 @@ function handleTourViewportChange() {
   scheduleTourAnchorUpdate()
 }
 function startTour() {
-  suppressScrollSave = true
+  if (tourVisible.value) return
+  suppressScrollSaveCount += 1
   tourStep.value = 0
   tourVisible.value = true
   window.addEventListener('resize', handleTourViewportChange)
   window.addEventListener('scroll', handleTourViewportChange, { passive: true })
   void nextTick().then(() => updateTourAnchor())
 }
-function finishTour() {
+function finishTour(persistSeen = true) {
+  if (tourVisible.value) {
+    suppressScrollSaveCount = Math.max(0, suppressScrollSaveCount - 1)
+  }
   tourVisible.value = false
-  suppressScrollSave = false
   tourAnchor.value = null
   tourUsingAlt.value = false
   if (tourRecalcTimer !== null) {
@@ -535,7 +562,7 @@ function finishTour() {
   }
   window.removeEventListener('resize', handleTourViewportChange)
   window.removeEventListener('scroll', handleTourViewportChange)
-  void setSeenFlag(SEEN_TOUR_KEY)
+  if (persistSeen) void setSeenFlag(SEEN_TOUR_KEY)
 }
 function tourNext() {
   if (tourStep.value >= TOUR_STEPS.length - 1) {
@@ -551,9 +578,8 @@ function tourPrev() {
     void nextTick().then(() => updateTourAnchor())
   }
 }
-// The save stop resolves dynamically (save button vs edit toggle): re-anchor
-// when edit mode flips mid-tour. No-op while the tour is hidden.
-watch(isEditMode, () => {
+// 引导期间侧栏/编辑态/源码态任意变动都重新计算锚点，避免高亮框悬空错位
+watch([isEditMode, leftSideOpen, rightSideOpen, leftSideWidth, rightSideWidth, isRawView], () => {
   scheduleTourAnchorUpdate()
 })
 
@@ -562,8 +588,8 @@ watch(isEditMode, () => {
 const saveNudgeVisible = ref(false)
 const saveNudgeText = computed(() =>
   pickCopy(
-    '直接写回需要先授权。想以后免弹窗保存，可安装本机写入助手（见 native-host 说明）。',
-    'Writing back needs a one-time authorization. To skip dialogs entirely, install the native host helper (see native-host docs).'
+    '直接写回需要先授权；安装本机写入助手后即可免弹窗静默保存。',
+    'Writing back needs a one-time authorization. Install the local writer helper to save silently.'
   )
 )
 const saveNudgeDismissLabel = computed(() => pickCopy('不再提示', 'Don’t remind me'))
@@ -572,23 +598,27 @@ function dismissSaveNudge() {
   void setSeenFlag(SEEN_SAVE_NUDGE_KEY)
 }
 
-// Auto-reload on file change (P1-1): opt-in via settings, local files only.
-// Rendering goes through the same-document handleContentChange path, so the
-// live scroll offset is preserved; edit mode / unsaved changes pause polling.
+// Auto-reload on file change (P1-1): opt-in via settings, local Markdown files only.
 let docWatcher: DocWatcherHandle | null = null
 
 function isDocWatcherPaused() {
-  return isEditMode.value || isDirty.value || pendingSwitchHref !== null
+  return (
+    isEditMode.value ||
+    isDirty.value ||
+    pendingSwitchHref !== null ||
+    !isMarkdownDocHref(currentActiveHref.value)
+  )
 }
 
 function handleExternalDocChange(fresh: string, baseline: DocWatcherSnapshot) {
-  // Stale-fetch guard: a save, edit, or document switch that landed while
-  // the poll was in flight owns the view now — drop this result.
   if (baseline.href !== currentActiveHref.value) return
   if (baseline.content !== rawMarkdownContent.value) return
   if (isEditMode.value || isDirty.value) return
-  void handleContentChange(fresh).then(() => {
-    showToast('🔄 检测到文件变更，已自动重新加载')
+  void handleContentChange(fresh).then((committed) => {
+    if (committed) {
+      invalidateFulltextIndex()
+      showToast('检测到文件变更，已自动重新加载')
+    }
   })
 }
 
@@ -597,12 +627,14 @@ function syncDocWatcher() {
   if (want && !docWatcher) {
     docWatcher = startDocWatcher({
       fetchContent: fetchDocContent,
-      getSnapshot: () => ({ href: currentActiveHref.value, content: rawMarkdownContent.value }),
+      getSnapshot: () => {
+        if (!isMarkdownDocHref(currentActiveHref.value)) return null
+        return { href: currentActiveHref.value, content: rawMarkdownContent.value }
+      },
       isPaused: isDocWatcherPaused,
       isEnabled: () => settings.value.autoReload === true && isLocal.value,
       onExternalChange: handleExternalDocChange
     })
-    // Newly enabled: check immediately instead of waiting one interval.
     docWatcher.checkNow()
   } else if (!want && docWatcher) {
     docWatcher.stop()
@@ -612,14 +644,20 @@ function syncDocWatcher() {
 
 function toggleEditMode() {
   if (isEditMode.value) {
-    finishInPlaceEdit()
+    void finishInPlaceEdit()
   } else {
+    if (isRawView.value) {
+      isRawView.value = false
+    }
     isEditMode.value = true
-    showToast('✏️ 已开启原地所见即所得编辑模式，可直接在页面上修改')
+    showToast('已开启原地所见即所得编辑模式，可直接在页面上修改')
   }
 }
 
 async function handleInPlaceInput() {
+  // 仅编辑模式下记录脏状态，防止阅读态勾选任务复选框误置 isDirty 并永久暂停自动重载
+  if (!isEditMode.value) return
+  editSeq += 1
   isDirty.value = true
   await refreshOutline()
 }
@@ -632,138 +670,156 @@ async function refreshOutline() {
   const result = await extractOutline(contentRef.value, settings.value.maxOutlineExpandLevel)
   if (seq === outlineSeq) {
     outlineData.value = result
-    renderTocContainer(result.list)
+    renderTocContainer(result.list, contentRef.value, scrollToAnchor)
   }
 }
 
+function downloadMarkdownFallback(fileName: string, content: string): void {
+  const blob = new Blob([content], { type: 'text/markdown;charset=utf-8' })
+  const url = URL.createObjectURL(blob)
+  const a = document.createElement('a')
+  a.href = url
+  a.download = fileName.replace(/[/\\?%*:|"<>]/g, '_') || 'document.md'
+  document.body.appendChild(a)
+  a.click()
+  document.body.removeChild(a)
+  setTimeout(() => URL.revokeObjectURL(url), 1000)
+}
+
 async function saveInPlace(): Promise<boolean> {
-  if (!contentRef.value) return false
-  // 无修改时跳过写盘，避免无意义的磁盘写入
+  if (!contentRef.value || isSaving) return false
   if (!isDirty.value) {
     showToast('没有需要保存的修改')
     return true
   }
-  const newMarkdown = await domToMarkdown(contentRef.value)
-  const fileUrl = currentActiveHref.value
-  const fileName = decodeURIComponent(fileUrl.split('/').pop() || 'document.md')
-
-  // 1. 静默保存：已授权的文件句柄优先，其次已授权目录句柄（覆盖原文件，绝不新建）
-  try {
-    const silentSuccess = (await trySilentSave(fileUrl, newMarkdown)) || (await trySilentSaveViaDirectory(fileUrl, newMarkdown))
-    if (silentSuccess) {
-      rawMarkdownContent.value = newMarkdown
+  isSaving = true
+  const savedEditSeq = editSeq
+  const markSaved = (markdown: string) => {
+    rawMarkdownContent.value = markdown
+    if (editSeq === savedEditSeq) {
       isDirty.value = false
-      showToast('✓ 已直接静默覆盖保存至原文件')
-      return true
     }
-  } catch (e) {
-    console.warn('Silent save check error:', e)
+    invalidateFulltextIndex()
   }
-
-  // 2. 本机写入宿主（Native Messaging）：已安装时直接覆盖原文件，零弹窗
   try {
-    if (await tryNativeSave(fileUrl, newMarkdown)) {
-      rawMarkdownContent.value = newMarkdown
-      isDirty.value = false
-      showToast('✓ 已覆盖保存至原文件')
-      return true
-    }
-  } catch (e) {
-    console.warn('Native save error:', e)
-  }
+    const newMarkdown = await domToMarkdown(contentRef.value)
+    const fileUrl = cleanDocHref(currentActiveHref.value)
+    const fileName = safeDecode(fileUrl.split('/').pop() || 'document.md')
 
-  // 3. 首次授权：让用户选择文档所在文件夹（readwrite）。
-  //    目录句柄持久化后，该文件夹内所有文件均静默覆盖保存，不再弹任何对话框。
-  // R2 save-back nudge: silent + native both unavailable — surface the
-  // dialog-free native-host option once (dismissible, non-blocking).
-  if (!(await hasSeenFlag(SEEN_SAVE_NUDGE_KEY))) {
-    saveNudgeVisible.value = true
-  }
-  if ('showDirectoryPicker' in window) {
+    // 1. 静默保存：已授权的文件句柄优先，其次已授权目录句柄（覆盖原文件，绝不新建）
     try {
-      const dirHandle = await (window as any).showDirectoryPicker({ mode: 'readwrite', id: 'markcraft-workspace' })
-      const dirUrl = fileUrl.substring(0, fileUrl.lastIndexOf('/') + 1) || fileUrl
-      // create:false：选中的文件夹里必须已存在同名文件，防止误存到错误位置
-      const fileHandle = await dirHandle.getFileHandle(fileName, { create: false })
-      const ok = await writeToFileHandle(fileHandle, newMarkdown)
-      if (ok) {
-        await storeDirectoryHandle(dirUrl, dirHandle)
-        await storeFileHandle(fileUrl, fileHandle)
-        rawMarkdownContent.value = newMarkdown
-        isDirty.value = false
-        showToast('✓ 已覆盖保存原文件；此文件夹后续将静默保存')
+      const silentSuccess = (await trySilentSave(fileUrl, newMarkdown)) || (await trySilentSaveViaDirectory(fileUrl, newMarkdown))
+      if (silentSuccess) {
+        markSaved(newMarkdown)
+        showToast('已直接静默覆盖保存至原文件')
+        return true
+      }
+    } catch (e) {
+      console.warn('Silent save check error:', e)
+    }
+
+    // 2. 本机写入宿主（Native Messaging）：已安装时直接覆盖原文件，零弹窗
+    try {
+      if (await tryNativeSave(fileUrl, newMarkdown)) {
+        markSaved(newMarkdown)
+        showToast('已覆盖保存至原文件')
+        return true
+      }
+    } catch (e) {
+      console.warn('Native save error:', e)
+    }
+
+    // 3. 首次授权：让用户选择文档所在文件夹（readwrite）
+    if (!(await hasSeenFlag(SEEN_SAVE_NUDGE_KEY))) {
+      saveNudgeVisible.value = true
+    }
+    if ('showDirectoryPicker' in window) {
+      try {
+        const dirHandle = await (window as any).showDirectoryPicker({ mode: 'readwrite', id: 'markcraft-workspace' })
+        const dirUrl = fileUrl.substring(0, fileUrl.lastIndexOf('/') + 1) || fileUrl
+        const fileHandle = await dirHandle.getFileHandle(fileName, { create: false })
+        const ok = await writeToFileHandle(fileHandle, newMarkdown)
+        if (ok) {
+          await storeDirectoryHandle(dirUrl, dirHandle)
+          await storeFileHandle(fileUrl, fileHandle)
+          markSaved(newMarkdown)
+          showToast('已覆盖保存原文件；此文件夹后续将静默保存')
+          return true
+        }
+      } catch (err: any) {
+        if (err?.name === 'AbortError') {
+          showToast('已取消保存')
+          return false
+        }
+        console.warn('Directory authorization fallback:', err)
+      }
+    }
+
+    // 4. 兜底：单文件另存对话框（文件名已预填）
+    try {
+      if ('showSaveFilePicker' in window) {
+        const handle = await (window as any).showSaveFilePicker({
+          suggestedName: fileName,
+          types: [{
+            description: 'Markdown Document',
+            accept: { 'text/markdown': ['.md', '.markdown'] }
+          }]
+        })
+        if (handle) {
+          await storeFileHandle(fileUrl, handle)
+          const ok = await writeToFileHandle(handle, newMarkdown)
+          if (ok) {
+            markSaved(newMarkdown)
+            showToast('文件已授权并保存，后续将直接静默保存')
+            return true
+          }
+        }
+      } else {
+        // 浏览器不支持 File System Access API 时走下载兜底，避免用户修改无处保存
+        downloadMarkdownFallback(fileName, newMarkdown)
+        markSaved(newMarkdown)
+        showToast('当前环境不支持原地覆写，已下载保存副本')
         return true
       }
     } catch (err: any) {
       if (err?.name === 'AbortError') {
-        showToast('✕ 已取消保存')
+        showToast('已取消保存')
         return false
       }
-      // 选错文件夹（不含当前文档）等情况 → 回退到单文件对话框
-      console.warn('Directory authorization fallback:', err)
-    }
-  }
-
-  // 4. 兜底：单文件另存对话框（文件名已预填）
-  try {
-    if ('showSaveFilePicker' in window) {
-      const handle = await (window as any).showSaveFilePicker({
-        suggestedName: fileName,
-        types: [{
-          description: 'Markdown Document',
-          accept: { 'text/markdown': ['.md', '.markdown'] }
-        }]
-      })
-      if (handle) {
-        await storeFileHandle(fileUrl, handle)
-
-        const ok = await writeToFileHandle(handle, newMarkdown)
-        if (ok) {
-          rawMarkdownContent.value = newMarkdown
-          isDirty.value = false
-          showToast('✓ 文件已授权并保存，后续将直接静默保存')
-          return true
-        }
-      }
-    }
-  } catch (err: any) {
-    if (err.name === 'AbortError') {
-      showToast('✕ 已取消保存')
+      console.warn('File save error:', err)
+      showToast('保存失败: ' + (err?.message || '未知错误'))
       return false
     }
-    console.warn('File save error:', err)
-    showToast('✕ 保存失败: ' + (err.message || '未知错误'))
-    return false
-  }
 
-  return false
+    showToast('保存失败，未能获取文件写入权限')
+    return false
+  } finally {
+    isSaving = false
+  }
 }
 
 async function finishInPlaceEdit() {
-  if (isDirty.value && contentRef.value) {
+  const wasDirty = isDirty.value
+  if (wasDirty && contentRef.value) {
     const saved = await saveInPlace()
     if (!saved) {
-      // User cancelled save dialog
       return
     }
   }
 
-  if (contentRef.value) {
-    const newMarkdown = await domToMarkdown(contentRef.value)
-    rawMarkdownContent.value = newMarkdown
-    // Exiting edit mode re-renders: preserve the live offset across the DOM swap.
+  // 仅当发生过修改时才重新渲染已保存的 Markdown；未修改直接退出编辑态，防止有损 DOM 往返破坏原文档
+  if (wasDirty && contentRef.value) {
     const liveY = readCurrentScrollY()
-    await updateMarkdown(newMarkdown)
+    await updateMarkdown(rawMarkdownContent.value)
     window.scrollTo(0, liveY)
     updateReadingProgress()
   }
   isEditMode.value = false
   isDirty.value = false
-  showToast('✓ 已退出编辑模式')
+  showToast('已退出编辑模式')
 }
 
 function cancelInPlaceEdit() {
-  // Discarding edits re-renders from the saved markdown: keep the live offset.
   const liveY = readCurrentScrollY()
   void updateMarkdown(rawMarkdownContent.value).then(() => {
     window.scrollTo(0, liveY)
@@ -771,7 +827,16 @@ function cancelInPlaceEdit() {
   })
   isEditMode.value = false
   isDirty.value = false
-  showToast('✕ 已放弃未保存的修改')
+  showToast('已放弃未保存的修改')
+}
+
+function handleModalThemeChanged(theme: PageTheme) {
+  currentTheme.value = theme
+  const effective = applyTheme(theme)
+  if (effective !== lastAppliedEffectiveTheme) {
+    lastAppliedEffectiveTheme = effective
+    void rerenderMermaidDiagrams()
+  }
 }
 
 function toggleTheme() {
@@ -787,56 +852,71 @@ function toggleTheme() {
   const curIdx = sequence.indexOf(currentTheme.value)
   const next = sequence[(curIdx + 1) % sequence.length]
   currentTheme.value = next
-  applyTheme(next)
+  const effective = applyTheme(next)
+  lastAppliedEffectiveTheme = effective
   void rerenderMermaidDiagrams()
-  // 必须复用同一 useStorage 实例：新建实例会以默认设置整体写回，
-  // 覆盖用户已保存的字体/宽度/插件等设置
   void saveSettings({ pageTheme: next })
 }
 
-// URL-synced document switch (Bug3 fix): every in-place document change goes
-// through here so the address bar, history, sidebar highlight and scroll
-// restore stay consistent. `content` skips the fetch when the caller already
-// has it (sidebar in-memory path); `anchor` jumps to a heading afterwards
-// (shared section links win over the remembered offset).
+/** 切文档前检查未保存修改，避免静默丢失编辑或携脏状态覆盖下一个文档。 */
+function confirmLeaveDirtyEdit(): boolean {
+  if (!isEditMode.value || !isDirty.value) return true
+  const confirmed = window.confirm(
+    pickCopy(
+      '当前文档有未保存的修改，切换文档将放弃这些更改，确定继续吗？',
+      'You have unsaved changes. Switching documents will discard them. Continue?'
+    )
+  )
+  return confirmed
+}
+
+// URL-synced document switch with monotonic sequence guard against out-of-order fetches
 let pendingSwitchHref: string | null = null
+let switchSeq = 0
 async function switchToDocument(
   href: string,
   content?: string,
-  opts?: { replace?: boolean; anchor?: string | null }
+  opts?: { replace?: boolean; anchor?: string | null; skipUrlSync?: boolean; skipFlushOld?: boolean }
 ): Promise<void> {
   if (!href) return
-  if (isSameDocument(href, currentActiveHref.value) && content === undefined) return
-  if (pendingSwitchHref === href) return
+  if (isSameDocument(href, currentActiveHref.value) && content === undefined) {
+    if (opts?.anchor) void scrollToAnchorWithRetry(opts.anchor, currentActiveHref.value)
+    return
+  }
+  if (!confirmLeaveDirtyEdit()) return
+  const seq = ++switchSeq
   pendingSwitchHref = href
   try {
     let raw = content
     if (raw === undefined) {
       raw = await fetchDocContent(href)
+      if (seq !== switchSeq) return
       if (raw === null) {
-        // bg-fetch failed (e.g. no file access): full navigation lets the
-        // browser show the real document / error instead of a blank reader.
         window.location.href = href
         return
       }
     }
-    await handleContentChange(raw, href, { replace: opts?.replace })
+    if (seq !== switchSeq) return
+    // 切换目标已确认：立即退出旧文档的编辑与脏状态，杜绝 ⌘S 误覆写新文档
+    isEditMode.value = false
+    isDirty.value = false
+    const committed = await handleContentChange(raw, href, {
+      replace: opts?.replace,
+      skipUrlSync: opts?.skipUrlSync,
+      skipScrollRestore: Boolean(opts?.anchor),
+      skipFlushOld: opts?.skipFlushOld
+    })
+    if (!committed || seq !== switchSeq) return
     sideRef.value?.setActiveHref(href)
     if (opts?.anchor) void scrollToAnchorWithRetry(opts.anchor, href)
   } finally {
-    if (pendingSwitchHref === href) pendingSwitchHref = null
+    if (seq === switchSeq && pendingSwitchHref === href) pendingSwitchHref = null
   }
 }
 
-// R8 direct-to-section: retry the anchor jump while async layout settles
-// (Mermaid/images shift offsets after first paint). Aborts when a newer
-// document switch takes over the viewport.
 const ANCHOR_RETRY_DELAYS_MS = [0, 120, 350, 800, 1500]
 const ANCHOR_HEADER_OFFSET = 54
 function findAnchorElement(anchor: string): HTMLElement | null {
-  // DOM ids hold the ENCODED slug (extractOutline writes href.slice(1)), so
-  // try the literal anchor first; the decoded form is a legacy fallback
-  // (pre-R8 scrollToAnchor decoded unconditionally, breaking CJK jumps).
   let raw = ''
   try {
     raw = anchor.replace(/^#+/, '')
@@ -844,19 +924,26 @@ function findAnchorElement(anchor: string): HTMLElement | null {
     return null
   }
   if (!raw) return null
-  const candidates = [raw]
+  // 同时尝试原样、decode 与 encode 三种形态，确保中文/Emoji 在直链与 #mdr-doc=&a= 下都能命中编码后的 DOM id
+  const candidates = new Set<string>([raw])
   try {
     const decoded = decodeURIComponent(raw)
-    if (decoded && decoded !== raw) candidates.push(decoded)
+    if (decoded) candidates.add(decoded)
   } catch {
-    // Malformed escape: literal-only lookup.
+    // Malformed escape
+  }
+  try {
+    const encoded = encodeURIComponent(raw)
+    if (encoded) candidates.add(encoded)
+  } catch {
+    // Ignore
   }
   for (const id of candidates) {
     try {
       const el = document.getElementById(id)
       if (el) return el
     } catch {
-      // Invalid id characters: try the next candidate.
+      // Invalid id characters
     }
   }
   return null
@@ -875,13 +962,11 @@ async function scrollToAnchorWithRetry(anchor: string, docHref?: string): Promis
     const el = findAnchorElement(anchor)
     if (!el) continue
     const elementPosition = el.getBoundingClientRect().top
-    // Settled when the heading sits just under the fixed header.
     if (Math.abs(elementPosition - ANCHOR_HEADER_OFFSET) <= 3) return
     window.scrollTo({
       top: Math.max(0, elementPosition + window.pageYOffset - ANCHOR_HEADER_OFFSET),
       behavior: 'auto'
     })
-    // Last attempt always applies; earlier ones re-verify after layout shifts.
     if (i === ANCHOR_RETRY_DELAYS_MS.length - 1) return
   }
 }
@@ -902,57 +987,48 @@ function handlePaletteSelectHeading(headingId: string) {
 
 async function handlePaletteAction(actionId: string) {
   if (actionId === 'settings') {
-    settingsVisible.value = true
+    openSettingsModal()
   } else if (actionId === 'theme') {
     toggleTheme()
   } else if (actionId === 'raw') {
-    // 面板中该指令的 id 为 'raw'（切换原始源码/在线编辑）
     toggleEditMode()
   } else if (actionId === 'fullscreen') {
-    if (!document.fullscreenElement) document.documentElement.requestFullscreen()
-    else document.exitFullscreen()
+    try {
+      if (!document.fullscreenElement) await document.documentElement.requestFullscreen()
+      else await document.exitFullscreen()
+    } catch {
+      // Fullscreen denied or unsupported
+    }
   } else if (actionId === 'print') {
-    window.print()
+    // 等待命令面板彻底关闭并重绘后再触发打印，防止弹窗叠印在 PDF 上
+    searchVisible.value = false
+    await nextTick()
+    setTimeout(() => window.print(), 160)
   } else if (actionId === 'copy-rich') {
     if (contentRef.value) {
       const ok = await copyAsRichText(contentRef.value)
-      if (ok) showToast('✓ 已复制富文本排版，可直接粘贴至公众号 / 知乎')
-      else showToast('✕ 复制失败，请稍后重试')
+      if (ok) showToast('已复制富文本排版，可直接粘贴至公众号 / 知乎')
+      else showToast('复制失败，请稍后重试')
     }
   } else if (actionId === 'export-html') {
-    const docTitle = document.title || 'MarkCraft-Export'
-    // Live-element export: rendered Mermaid SVGs + inlined images + sanitize.
-    // Falls back to the string entry when the article node is unavailable.
+    const docTitle = currentDocBasename.value
     if (contentRef.value) {
-      const ok = await exportElementAsStandaloneHtml(docTitle, contentRef.value)
-      showToast(ok ? '✓ 已成功导出单文件 HTML' : '✕ 导出失败，请稍后重试')
+      const ok = await exportElementAsStandaloneHtml(docTitle, contentRef.value, cleanDocHref(currentActiveHref.value))
+      showToast(ok ? '已成功导出单文件 HTML' : '导出失败，请稍后重试')
     } else {
       exportAsStandaloneHtml(docTitle, renderedHtml.value)
-      showToast('✓ 已成功导出单文件 HTML')
+      showToast('已成功导出单文件 HTML')
     }
   } else if (actionId === 'export-md') {
-    const docTitle = document.title || 'document'
+    const docTitle = currentDocBasename.value
     const md = contentRef.value && isEditMode.value ? await domToMarkdown(contentRef.value) : rawMarkdownContent.value
-    const blob = new Blob([md], { type: 'text/markdown;charset=utf-8' })
-    const url = URL.createObjectURL(blob)
-    const a = document.createElement('a')
-    a.href = url
-    a.download = `${docTitle.replace(/[/\\?%*:|"<>]/g, '_')}.md`
-    document.body.appendChild(a)
-    a.click()
-    document.body.removeChild(a)
-    URL.revokeObjectURL(url)
-    showToast('✓ 已成功下载 Markdown 文件')
+    downloadMarkdownFallback(`${docTitle}.md`, md)
+    showToast('已成功下载 Markdown 文件')
   }
 }
 
-// Back/forward through in-place switches (history.pushState): treat it as a
-// document switch with the same save-old / restore-new ordering. The state
-// carries the exact doc href; when it is missing (initial entry, hash-route
-// traversal) the pointer is re-parsed from the location instead.
 function handlePopState(e: PopStateEvent) {
   const state = (e.state || {}) as { mdrHref?: unknown; href?: unknown }
-  // `mdrHref` is the current shape; legacy `href` entries predate the fix.
   const stateHref = typeof state.mdrHref === 'string' && state.mdrHref
     ? state.mdrHref
     : typeof state.href === 'string' && state.href
@@ -960,18 +1036,24 @@ function handlePopState(e: PopStateEvent) {
       : null
   const parsed = parseDocUrl(window.location.href)
   const target = stateHref || parsed.docHref || window.location.href.split('#')[0]
-  if (!target || isSameDocument(target, currentActiveHref.value) || pendingSwitchHref === target) return
-  void switchToDocument(target, undefined, { anchor: parsed.anchor })
+  if (!target || pendingSwitchHref === target) return
+  if (isSameDocument(target, currentActiveHref.value)) {
+    if (parsed.anchor) void scrollToAnchorWithRetry(parsed.anchor, currentActiveHref.value)
+    return
+  }
+  // popstate 已经在浏览器历史栈中移动，禁止再 pushState 破坏前进历史
+  void switchToDocument(target, undefined, { anchor: parsed.anchor, skipUrlSync: true })
 }
 
-// Back/forward through hash-route entries fires popstate too; the guards make
-// the second event a no-op. Manual hash edits to #mdr-doc=… also land here.
-// Plain heading anchors are ignored so in-page jumps keep working.
 function handleHashChange() {
   const parsed = parseDocUrl(window.location.href)
   if (!parsed.docHref) return
-  if (isSameDocument(parsed.docHref, currentActiveHref.value) || pendingSwitchHref === parsed.docHref) return
-  void switchToDocument(parsed.docHref, undefined, { anchor: parsed.anchor })
+  if (pendingSwitchHref === parsed.docHref) return
+  if (isSameDocument(parsed.docHref, currentActiveHref.value)) {
+    if (parsed.anchor) void scrollToAnchorWithRetry(parsed.anchor, currentActiveHref.value)
+    return
+  }
+  void switchToDocument(parsed.docHref, undefined, { anchor: parsed.anchor, skipUrlSync: true })
 }
 
 function flushCurrentScroll() {
@@ -983,74 +1065,106 @@ function handleVisibilityChange() {
     flushScrollPosition(currentActiveHref.value)
   }
 }
-function handleGlobalKeydown(e: KeyboardEvent) {
-  // 焦点在可编辑元素时归还按键，避免劫持宿主页/扩展自身输入框的文本操作；
-  // 扩展 UI 内仅保留搜索面板的 Cmd+K 与编辑画布中的 Cmd+S
-  const target = e.target as HTMLElement | null
-  const isEditable = !!target && (target.tagName === 'INPUT' || target.tagName === 'TEXTAREA' || target.isContentEditable)
-  if (isEditable) {
-    const appRoot = document.getElementById('mdr-root')
-    const inApp = !!appRoot && !!target && appRoot.contains(target)
-    const isMeta = e.metaKey || e.ctrlKey
-    const key = e.key.toLowerCase()
-    const allowToggleSearch = inApp && isMeta && key === 'k'
-    const inEditor = inApp && !!contentRef.value && (target === contentRef.value || contentRef.value.contains(target))
-    const allowSave = inEditor && isMeta && key === 's'
-    // R5 RAW toggle is allowed from inputs too (it never steals text).
-    const allowRaw = inApp && isMeta && e.shiftKey && key === 'm'
-    if (!allowToggleSearch && !allowSave && !allowRaw) return
-  }
 
-  const isMeta = e.metaKey || e.ctrlKey
-  if (isMeta && e.key.toLowerCase() === 'k') {
+function handleBeforeUnload(e: BeforeUnloadEvent) {
+  if (isEditMode.value && isDirty.value) {
     e.preventDefault()
-    searchVisible.value = !searchVisible.value
-  } else if (isMeta && e.key.toLowerCase() === 'b') {
-    e.preventDefault()
-    leftSideOpen.value = !leftSideOpen.value
-  } else if (isMeta && e.key.toLowerCase() === 'u') {
-    e.preventDefault()
-    rightSideOpen.value = !rightSideOpen.value
-  } else if (isMeta && e.key.toLowerCase() === 'e') {
-    e.preventDefault()
-    toggleEditMode()
-  } else if (isMeta && e.shiftKey && e.key.toLowerCase() === 'm') {
-    // R5: RAW source toggle (manifest commands use Alt+Shift+*; no clash).
-    e.preventDefault()
-    toggleRawView()
-  } else if (isMeta && e.key.toLowerCase() === 's') {
-    if (isEditMode.value) {
-      e.preventDefault()
-      saveInPlace()
-    }
-  } else if (isMeta && e.key === ',') {
-    e.preventDefault()
-    settingsVisible.value = !settingsVisible.value
-  } else if (e.altKey && e.key.toLowerCase() === 'c') {
-    e.preventDefault()
-    handlePaletteAction('copy-rich')
-  } else if (e.altKey && e.key.toLowerCase() === 'h') {
-    e.preventDefault()
-    handlePaletteAction('export-html')
+    e.returnValue = ''
   }
 }
 
-// 弹窗 / 设置页修改 chrome.storage.local 后广播到所有上下文，这里实时应用，
-// 免去手动刷新页面。主题/字体/宽度/自定义 CSS 为纯样式切换；插件集合变化需
-// 重渲染——编辑模式下跳过（避免冲掉未保存修改），退出编辑时会带新设置重渲染。
+let lastViewportWidth = window.innerWidth
+function handleResponsiveResize() {
+  const w = window.innerWidth
+  if (lastViewportWidth >= 1100 && w < 1100) {
+    rightSideOpen.value = false
+  }
+  if (lastViewportWidth >= 900 && w < 900) {
+    leftSideOpen.value = false
+  }
+  lastViewportWidth = w
+}
+
+function handleGlobalKeydown(e: KeyboardEvent) {
+  // Tour 弹窗支持 Escape 退出（无更高层级弹窗打开时）
+  if (
+    e.key === 'Escape' &&
+    tourVisible.value &&
+    !searchVisible.value &&
+    !settingsVisible.value &&
+    !lightboxVisible.value
+  ) {
+    e.preventDefault()
+    finishTour()
+    return
+  }
+
+  const target = e.target as HTMLElement | null
+  const isEditable = !!target && (target.tagName === 'INPUT' || target.tagName === 'TEXTAREA' || target.isContentEditable)
+  const isMeta = e.metaKey || e.ctrlKey
+  const key = e.key.toLowerCase()
+  const singleMeta = isMeta && !e.shiftKey && !e.altKey
+
+  if (isEditable) {
+    const appRoot = document.getElementById('mdr-root')
+    const inApp = !!appRoot && !!target && appRoot.contains(target)
+    const allowToggleSearch = inApp && singleMeta && key === 'k'
+    const inEditor = inApp && !!contentRef.value && (target === contentRef.value || contentRef.value.contains(target))
+    const allowSave = inEditor && singleMeta && key === 's'
+    const allowExitEdit = inEditor && singleMeta && key === 'e'
+    const allowRaw = inApp && isMeta && e.shiftKey && !e.altKey && key === 'm'
+    if (!allowToggleSearch && !allowSave && !allowExitEdit && !allowRaw) return
+  }
+
+  if (singleMeta && key === 'k') {
+    e.preventDefault()
+    if (searchVisible.value) searchVisible.value = false
+    else openSearchModal()
+  } else if (singleMeta && key === 'b') {
+    e.preventDefault()
+    leftSideOpen.value = !leftSideOpen.value
+  } else if (singleMeta && key === 'u') {
+    e.preventDefault()
+    rightSideOpen.value = !rightSideOpen.value
+  } else if (singleMeta && key === 'e') {
+    e.preventDefault()
+    toggleEditMode()
+  } else if (isMeta && e.shiftKey && !e.altKey && key === 'm') {
+    e.preventDefault()
+    toggleRawView()
+  } else if (singleMeta && key === 's') {
+    if (isEditMode.value) {
+      e.preventDefault()
+      void saveInPlace()
+    }
+  } else if (singleMeta && e.key === ',') {
+    e.preventDefault()
+    if (settingsVisible.value) settingsVisible.value = false
+    else openSettingsModal()
+  } else if (e.altKey && !isMeta && !e.shiftKey && e.code === 'KeyC') {
+    // 使用 e.code 而非 e.key，避免 macOS Option+C 产出 'ç' 导致快捷键失效
+    e.preventDefault()
+    void handlePaletteAction('copy-rich')
+  } else if (e.altKey && !isMeta && !e.shiftKey && e.code === 'KeyH') {
+    e.preventDefault()
+    void handlePaletteAction('export-html')
+  } else if (e.altKey && !isMeta && !e.shiftKey && e.code === 'KeyS') {
+    e.preventDefault()
+    void handlePaletteAction('export-md')
+  }
+}
+
 function handleStorageChanges(changes: Record<string, chrome.storage.StorageChange>, area: string) {
   if (area !== 'local' || !changes.settings) return
   const next = normalizeSettings(changes.settings.newValue)
-  const pluginsChanged = JSON.stringify(next.mdPlugins) !== JSON.stringify(settings.value.mdPlugins)
-  const themeChanged = next.pageTheme !== settings.value.pageTheme
+  const nextPluginSig = JSON.stringify([...next.mdPlugins].sort())
+  const pluginsChanged = nextPluginSig !== lastAppliedPluginSig
   settings.value = next
-  // Auto-reload toggle may have flipped (settings modal / popup / options).
   syncDocWatcher()
-  // 同步顶栏主题图标（弹窗/其他标签页修改时本页 currentTheme 不会自动更新）
   currentTheme.value = next.pageTheme
-  applyTheme(next.pageTheme)
-  if (themeChanged) {
-    // 主题变化后立即以新配色重绘已渲染的 Mermaid 图表（设置即时生效）
+  const effectiveTheme = applyTheme(next.pageTheme)
+  if (effectiveTheme !== lastAppliedEffectiveTheme) {
+    lastAppliedEffectiveTheme = effectiveTheme
     void rerenderMermaidDiagrams()
   }
   applyCustomStyles(
@@ -1064,10 +1178,18 @@ function handleStorageChanges(changes: Record<string, chrome.storage.StorageChan
   }
 }
 
+function handleRuntimeMessage(msg: any) {
+  if (msg?.type === 'command') {
+    if (msg.command === 'toggleSide') leftSideOpen.value = !leftSideOpen.value
+    if (msg.command === 'togglePageTheme') toggleTheme()
+  }
+}
+
+let isUnmounted = false
+let unsubThemeChange: (() => void) | null = null
+
 onMounted(async () => {
   try {
-    // We own scroll restoration per document; the browser default would fight
-    // restoreDocScroll() on reloads and in-place switches.
     history.scrollRestoration = 'manual'
   } catch {}
   window.addEventListener('keydown', handleGlobalKeydown)
@@ -1075,13 +1197,28 @@ onMounted(async () => {
   window.addEventListener('popstate', handlePopState)
   window.addEventListener('hashchange', handleHashChange)
   window.addEventListener('pagehide', flushCurrentScroll)
+  window.addEventListener('beforeunload', handleBeforeUnload)
+  window.addEventListener('resize', handleResponsiveResize, { passive: true })
   document.addEventListener('visibilitychange', handleVisibilityChange)
+  if (typeof chrome !== 'undefined' && chrome.storage?.onChanged) {
+    chrome.storage.onChanged.addListener(handleStorageChanges)
+  }
+  if (typeof chrome !== 'undefined' && chrome.runtime?.onMessage) {
+    chrome.runtime.onMessage.addListener(handleRuntimeMessage)
+  }
+  unsubThemeChange = onEffectiveThemeChange((effective) => {
+    if (effective !== lastAppliedEffectiveTheme) {
+      lastAppliedEffectiveTheme = effective
+      void rerenderMermaidDiagrams()
+    }
+  })
+
   updateReadingProgress()
   await loadSettings()
-  // Start the file-change watcher when opted in (local files only).
-  syncDocWatcher()
+  if (isUnmounted) return
+
   currentTheme.value = settings.value.pageTheme || 'auto'
-  applyTheme(currentTheme.value)
+  lastAppliedEffectiveTheme = applyTheme(currentTheme.value)
   applyCustomStyles(
     settings.value.enableCustomCSS ? settings.value.customCSS : undefined,
     settings.value.enableCustomContentWidth ? settings.value.customContentWidth : undefined,
@@ -1090,66 +1227,100 @@ onMounted(async () => {
   )
 
   await updateMarkdown(props.initialContent)
-  // Initial doc resolution (Bug3): a pasted / shared URL may point at a
-  // different document than the loaded file — via a full URL (navigation
-  // already handled it) or via a ?mdr-doc= / #mdr-doc= pointer (resolve it
-  // now, replacing the entry so refresh stays consistent). Doc-first: the
-  // switch renders + syncs the URL + restores that document's scroll, so the
-  // plain reload path below only runs when no pointer exists.
+  if (isUnmounted) return
+
   const initial = parseDocUrl(window.location.href)
   if (initial.docHref && !isSameDocument(initial.docHref, currentActiveHref.value)) {
-    await switchToDocument(initial.docHref, undefined, { replace: true, anchor: initial.anchor })
+    // skipFlushOld: 避免未渲染宿主页以 scrollY=0 冲掉原有滚动记忆
+    await switchToDocument(initial.docHref, undefined, {
+      replace: true,
+      anchor: initial.anchor,
+      skipFlushOld: true
+    })
   } else if (initial.anchor) {
-    // R8: an explicit section fragment (pasted/shared section link) wins over
-    // the remembered offset — TOC clicks never write hashes, so a present
-    // anchor always means section intent.
     await scrollToAnchorWithRetry(initial.anchor)
   } else {
-    // First paint: resume this document's remembered place (reload case),
-    // otherwise start at the top.
     await restoreDocScroll(currentActiveHref.value, scrollSwitchSeq)
   }
+  if (isUnmounted) return
+
+  // 初始文档解析完成后再启动文件监听，避免在解析 #mdr-doc= 前误检宿主页或目录页
+  syncDocWatcher()
 
   if (window.innerWidth < 1100) {
     rightSideOpen.value = false
   }
 
-  // R2 tour: first run only, after the document (and its scroll) settled.
   if (!(await hasSeenFlag(SEEN_TOUR_KEY))) {
-    startTour()
+    if (!isUnmounted) startTour()
   }
-
-  if (typeof chrome !== 'undefined' && chrome.storage?.onChanged) {
-    chrome.storage.onChanged.addListener(handleStorageChanges)
-  }
-
-  chrome.runtime.onMessage.addListener((msg) => {
-    if (msg.type === 'command') {
-      if (msg.command === 'toggleSide') leftSideOpen.value = !leftSideOpen.value
-      if (msg.command === 'togglePageTheme') toggleTheme()
-    }
-  })
 })
 
 onUnmounted(() => {
+  isUnmounted = true
   flushCurrentScroll()
+  if (tourVisible.value) {
+    finishTour(false)
+  }
+  if (toastTimer !== null) {
+    clearTimeout(toastTimer)
+    toastTimer = null
+  }
   if (docWatcher) {
     docWatcher.stop()
     docWatcher = null
+  }
+  if (unsubThemeChange) {
+    unsubThemeChange()
+    unsubThemeChange = null
   }
   window.removeEventListener('keydown', handleGlobalKeydown)
   window.removeEventListener('scroll', handleWindowScroll)
   window.removeEventListener('popstate', handlePopState)
   window.removeEventListener('hashchange', handleHashChange)
   window.removeEventListener('pagehide', flushCurrentScroll)
+  window.removeEventListener('beforeunload', handleBeforeUnload)
+  window.removeEventListener('resize', handleResponsiveResize)
   document.removeEventListener('visibilitychange', handleVisibilityChange)
   if (typeof chrome !== 'undefined' && chrome.storage?.onChanged) {
     chrome.storage.onChanged.removeListener(handleStorageChanges)
+  }
+  if (typeof chrome !== 'undefined' && chrome.runtime?.onMessage) {
+    chrome.runtime.onMessage.removeListener(handleRuntimeMessage)
   }
 })
 </script>
 
 <style scoped>
+.mdr-raw-pill--active {
+  background: var(--btn-primary-bg, var(--primary-color));
+  color: var(--btn-primary-text, #ffffff);
+  border-color: transparent;
+  box-shadow: 0 8px 20px rgba(0, 0, 0, 0.2);
+}
+
+.mdr-raw-pill--idle {
+  background: var(--bg-card);
+  color: var(--text-secondary);
+  border-color: var(--border-color);
+  box-shadow: 0 2px 8px rgba(0, 0, 0, 0.08);
+}
+
+.mdr-raw-pill--idle:hover {
+  color: var(--text-primary);
+  border-color: var(--text-muted);
+}
+
+.toast-fade-enter-active,
+.toast-fade-leave-active {
+  transition: opacity 0.18s ease;
+}
+
+.toast-fade-enter-from,
+.toast-fade-leave-to {
+  opacity: 0;
+}
+
 /* R5 RAW source view: plain pre over the held markdown, theme-aware */
 .mdr-raw-view {
   margin: 0;

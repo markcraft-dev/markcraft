@@ -31,6 +31,11 @@ const memoryCache = new Map<string, number>()
 let debounceTimer: ReturnType<typeof setTimeout> | null = null
 let pendingHref = ''
 let chromeHydrated = false
+let localHydrated = false
+/** 调试清空全量状态并 reload 前置位，阻断 pagehide/unmounted 把旧缓存重新写回存储。 */
+let savesSuppressed = false
+/** 写操作串行队列：确保 chrome.storage.local 读-合并-写不互相覆盖，也不抹除其他标签页或未水合文档。 */
+let chromeWriteChain: Promise<void> = Promise.resolve()
 
 function getChromeStorage(): chrome.storage.LocalStorageArea | null {
   try {
@@ -38,6 +43,23 @@ function getChromeStorage(): chrome.storage.LocalStorageArea | null {
     return g.chrome?.storage?.local ?? null
   } catch {
     return null
+  }
+}
+
+function hydrateFromLocalStorageOnce(): void {
+  if (localHydrated) return
+  localHydrated = true
+  try {
+    const raw = window.localStorage.getItem(LOCAL_STORAGE_KEY)
+    if (!raw) return
+    const parsed = JSON.parse(raw) as Record<string, unknown>
+    if (parsed && typeof parsed === 'object') {
+      for (const [k, v] of Object.entries(parsed)) {
+        if (isValidSavedY(v) && !memoryCache.has(k)) memoryCache.set(k, v)
+      }
+    }
+  } catch {
+    // Private mode or corrupt JSON
   }
 }
 
@@ -56,12 +78,16 @@ export function normalizeScrollKey(href: string): string {
   }
 }
 
-function trimCache(): Array<[string, number]> {
-  const entries = Array.from(memoryCache.entries())
+function trimEntries(entries: Array<[string, number]>): Array<[string, number]> {
   return entries.length > MAX_ENTRIES ? entries.slice(entries.length - MAX_ENTRIES) : entries
 }
 
+function trimCache(): Array<[string, number]> {
+  return trimEntries(Array.from(memoryCache.entries()))
+}
+
 function persistToLocalStorage(): void {
+  if (savesSuppressed) return
   try {
     window.localStorage.setItem(LOCAL_STORAGE_KEY, JSON.stringify(Object.fromEntries(trimCache())))
   } catch {
@@ -69,18 +95,52 @@ function persistToLocalStorage(): void {
   }
 }
 
-function persistToChromeStorage(): void {
+function persistKeyToChromeStorage(key: string, y: number): void {
+  if (savesSuppressed) return
   const area = getChromeStorage()
   if (!area) return
-  try {
-    void area.set({ [CHROME_STORAGE_KEY]: Object.fromEntries(trimCache()) }).catch(() => {})
-  } catch {
-    // Extension context invalidated: ignore, localStorage copy remains.
-  }
+  // 读-合并-写：绝不因本页未水合或单文档写入而抹除其他文档/标签页的阅读位置
+  chromeWriteChain = chromeWriteChain
+    .then(async () => {
+      if (savesSuppressed) return
+      let merged: Record<string, number> = {}
+      try {
+        const data = await area.get(CHROME_STORAGE_KEY)
+        const stored = (data as Record<string, unknown>)[CHROME_STORAGE_KEY]
+        if (stored && typeof stored === 'object') {
+          for (const [k, v] of Object.entries(stored as Record<string, unknown>)) {
+            if (isValidSavedY(v)) merged[k] = v
+          }
+        }
+      } catch {
+        // Ignore read error and merge from memoryCache
+      }
+      for (const [k, v] of memoryCache.entries()) {
+        merged[k] = v
+      }
+      merged[key] = y
+      const trimmed = Object.fromEntries(trimEntries(Object.entries(merged)))
+      if (savesSuppressed) return
+      await area.set({ [CHROME_STORAGE_KEY]: trimmed })
+    })
+    .catch(() => {
+      // Extension context invalidated: ignore, localStorage copy remains.
+    })
 }
 
 function isValidSavedY(value: unknown): value is number {
   return typeof value === 'number' && Number.isFinite(value) && value >= 0
+}
+
+/** 清空内存滚动缓存并抑制当前页面生命周期内的后续写入（供 debug 全量重置调用）。 */
+export function resetScrollMemoryAndSuppressSaves(): void {
+  savesSuppressed = true
+  pendingHref = ''
+  if (debounceTimer !== null) {
+    clearTimeout(debounceTimer)
+    debounceTimer = null
+  }
+  memoryCache.clear()
 }
 
 /** Read the live window scroll offset. */
@@ -94,23 +154,22 @@ export function readCurrentScrollY(): number {
 
 /**
  * Synchronously remember `scrollY` for `href` in memory + localStorage,
- * and mirror it to chrome.storage.local (fire-and-forget).
- * Safe to call during a document switch before the render replaces the DOM.
+ * and merge-mirror it to chrome.storage.local.
  */
 export function saveScrollPosition(href: string, scrollY: number): void {
-  if (!href) return
+  if (!href || savesSuppressed) return
+  hydrateFromLocalStorageOnce()
   const key = normalizeScrollKey(href)
   const y = Math.max(0, Math.round(scrollY))
+  memoryCache.delete(key)
   memoryCache.set(key, y)
-  // Re-insert order already handled by Map.set on existing keys (kept in place);
-  // evict oldest when over capacity.
   while (memoryCache.size > MAX_ENTRIES) {
     const oldest = memoryCache.keys().next()
     if (oldest.done) break
     memoryCache.delete(oldest.value)
   }
   persistToLocalStorage()
-  persistToChromeStorage()
+  persistKeyToChromeStorage(key, y)
 }
 
 /**
@@ -119,7 +178,7 @@ export function saveScrollPosition(href: string, scrollY: number): void {
  * scrolling settles so rapid scroll events don't thrash storage.
  */
 export function scheduleSaveScrollPosition(href: string): void {
-  if (!href) return
+  if (!href || savesSuppressed) return
   pendingHref = href
   if (debounceTimer !== null) clearTimeout(debounceTimer)
   debounceTimer = setTimeout(() => {
@@ -136,12 +195,12 @@ export function scheduleSaveScrollPosition(href: string): void {
  * write first so a switch can't be preceded by a stale delayed write.
  */
 export function flushScrollPosition(href?: string): void {
+  if (savesSuppressed) return
   const target = href || pendingHref || window.location.href
   if (debounceTimer !== null) {
     clearTimeout(debounceTimer)
     debounceTimer = null
   }
-  // If a different href was pending, it shares the same live offset — keep it too.
   if (pendingHref && pendingHref !== target) {
     saveScrollPosition(pendingHref, readCurrentScrollY())
   }
@@ -152,17 +211,15 @@ export function flushScrollPosition(href?: string): void {
 /**
  * Load the remembered offset for `href`. Returns null when the document was
  * never read (caller should scroll to top). Resolution order: memory ->
- * chrome.storage.local -> localStorage. Hits from slower layers are promoted
- * into memory for subsequent synchronous reads.
+ * chrome.storage.local -> localStorage.
  */
 export async function loadScrollPosition(href: string): Promise<number | null> {
-  if (!href) return null
+  if (!href || savesSuppressed) return null
+  hydrateFromLocalStorageOnce()
   const key = normalizeScrollKey(href)
   const mem = memoryCache.get(key)
   if (isValidSavedY(mem)) return mem
 
-  // One hydration from chrome.storage per session is enough; later saves
-  // already mirrored there. localStorage is always read (cheap + synchronous).
   const area = getChromeStorage()
   if (area && !chromeHydrated) {
     chromeHydrated = true
@@ -212,14 +269,8 @@ function sleep(ms: number): Promise<void> {
 }
 
 /**
- * Restore a remembered offset with retries. Rendered height settles
- * asynchronously (Vue v-html patch, images, Mermaid), so a single scrollTo may
- * clamp against a still-short document. Each attempt re-clamps to the live max
- * and keeps retrying while the window is still below the target; once the
- * target is reached (or attempts are exhausted) it stops.
- *
- * `shouldAbort` is polled between attempts so a superseding document switch
- * can cancel a stale restore instead of yanking the new document's viewport.
+ * Restore a remembered offset with retries. Aborts immediately if the user
+ * interacts via wheel/touch/keyboard so restoration never fights manual scroll.
  */
 export async function restoreScrollPosition(targetY: number, shouldAbort?: () => boolean): Promise<void> {
   const target = Math.max(0, Math.round(targetY))
@@ -227,38 +278,53 @@ export async function restoreScrollPosition(targetY: number, shouldAbort?: () =>
     if (!shouldAbort?.()) window.scrollTo(0, 0)
     return
   }
-  for (let i = 0; i < RESTORE_DELAYS_MS.length; i++) {
-    if (shouldAbort?.()) return
-    if (i === 0) await nextFrame()
-    else await sleep(RESTORE_DELAYS_MS[i])
-    if (shouldAbort?.()) return
-    let max = 0
-    try {
-      max = document.documentElement.scrollHeight - window.innerHeight
-    } catch {
-      break
+  let userInterrupted = false
+  const onUserInput = () => {
+    userInterrupted = true
+  }
+  const hasWindow = typeof window !== 'undefined' && typeof window.addEventListener === 'function'
+  if (hasWindow) {
+    window.addEventListener('wheel', onUserInput, { passive: true, once: true })
+    window.addEventListener('touchstart', onUserInput, { passive: true, once: true })
+    window.addEventListener('keydown', onUserInput, { passive: true, once: true })
+  }
+  try {
+    let stableZeroCount = 0
+    for (let i = 0; i < RESTORE_DELAYS_MS.length; i++) {
+      if (userInterrupted || shouldAbort?.()) return
+      if (i === 0) await nextFrame()
+      else await sleep(RESTORE_DELAYS_MS[i])
+      if (userInterrupted || shouldAbort?.()) return
+      let max = 0
+      try {
+        max = document.documentElement.scrollHeight - window.innerHeight
+      } catch {
+        break
+      }
+      if (max <= 0) {
+        stableZeroCount += 1
+        // 连续两次高度不足一屏时提前结束，不再反复把用户拽回顶部
+        if (stableZeroCount >= 2) break
+      } else {
+        stableZeroCount = 0
+      }
+      const y = Math.min(target, Math.max(0, max))
+      try {
+        window.scrollTo(0, y)
+      } catch {
+        break
+      }
+      await nextFrame()
+      const current = readCurrentScrollY()
+      if (Math.abs(current - target) <= 2 || y >= target - 2) {
+        break
+      }
     }
-    const y = Math.min(target, Math.max(0, max))
-    try {
-      window.scrollTo(0, y)
-    } catch {
-      break
-    }
-    await nextFrame()
-    const current = readCurrentScrollY()
-    // Reached the target (or the whole page is shorter): done.
-    if (Math.abs(current - target) <= 2 || y >= target - 2 || max <= 0) {
-      // When clamped below the target the content may still grow — keep
-      // retrying unless this was the last attempt.
-      if (y >= target - 2 || i === RESTORE_DELAYS_MS.length - 1) break
+  } finally {
+    if (hasWindow) {
+      window.removeEventListener('wheel', onUserInput)
+      window.removeEventListener('touchstart', onUserInput)
+      window.removeEventListener('keydown', onUserInput)
     }
   }
-}
-
-/** Forget one document's remembered offset (e.g. after the file shrinks). */
-export function forgetScrollPosition(href: string): void {
-  if (!href) return
-  memoryCache.delete(normalizeScrollKey(href))
-  persistToLocalStorage()
-  persistToChromeStorage()
 }

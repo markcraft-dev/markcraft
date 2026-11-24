@@ -48,6 +48,11 @@ export interface DocWatcherHandle {
 /** Poll cadence: worst-case detection ≈ interval + one fetch round-trip (≤2s per P1-1). */
 export const DOC_WATCHER_POLL_MS = 1500
 
+/** 归一化行尾：浏览器 `<pre>` DOM 解析会把 CRLF 折成 LF，而 bg-fetch 原样保留 `\r\n`。 */
+function normalizeLineEndings(text: string): string {
+  return text.replace(/\r\n?/g, '\n')
+}
+
 export function startDocWatcher(cb: DocWatcherCallbacks): DocWatcherHandle {
   let stopped = false
   let timer: ReturnType<typeof setTimeout> | null = null
@@ -56,6 +61,11 @@ export function startDocWatcher(cb: DocWatcherCallbacks): DocWatcherHandle {
   function schedule(delay: number) {
     if (stopped) return
     if (timer !== null) clearTimeout(timer)
+    // 标签页不可见时挂起轮询，待 visibilitychange 切回可见时立刻补检
+    if (typeof document !== 'undefined' && document.visibilityState !== 'visible') {
+      timer = null
+      return
+    }
     timer = setTimeout(tick, delay)
   }
 
@@ -70,7 +80,11 @@ export function startDocWatcher(cb: DocWatcherCallbacks): DocWatcherHandle {
             inFlight = true
             try {
               const fresh = await cb.fetchContent(baseline.href)
-              if (!stopped && fresh !== null && fresh !== baseline.content) {
+              if (
+                !stopped &&
+                fresh !== null &&
+                normalizeLineEndings(fresh) !== normalizeLineEndings(baseline.content)
+              ) {
                 cb.onExternalChange(fresh, baseline)
               }
             } finally {
@@ -85,10 +99,32 @@ export function startDocWatcher(cb: DocWatcherCallbacks): DocWatcherHandle {
     schedule(DOC_WATCHER_POLL_MS)
   }
 
+  const handleVisibilityChange = () => {
+    if (stopped) return
+    if (document.visibilityState === 'visible') {
+      if (!inFlight) {
+        if (timer !== null) {
+          clearTimeout(timer)
+          timer = null
+        }
+        void tick()
+      }
+    } else if (timer !== null) {
+      clearTimeout(timer)
+      timer = null
+    }
+  }
+  if (typeof document !== 'undefined') {
+    document.addEventListener('visibilitychange', handleVisibilityChange)
+  }
+
   schedule(DOC_WATCHER_POLL_MS)
   return {
     stop() {
       stopped = true
+      if (typeof document !== 'undefined') {
+        document.removeEventListener('visibilitychange', handleVisibilityChange)
+      }
       if (timer !== null) {
         clearTimeout(timer)
         timer = null

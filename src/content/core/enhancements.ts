@@ -46,17 +46,48 @@ function setCopyButtonContent(btn: HTMLButtonElement, state: 'idle' | 'copied') 
   btn.appendChild(label)
 }
 
+export interface EnhanceOptions {
+  baseHref?: string
+  onAnchorClick?: (hash: string) => void
+  onDocLinkClick?: (href: string, anchor?: string) => void
+}
+
+function attachCopyHandler(btn: HTMLButtonElement, getText: () => string) {
+  let resetTimer: number | null = null
+  btn.addEventListener('click', async (e) => {
+    e.stopPropagation()
+    const textToCopy = getText()
+    try {
+      await navigator.clipboard.writeText(textToCopy)
+      btn.classList.add('copied')
+      setCopyButtonContent(btn, 'copied')
+      if (resetTimer !== null) window.clearTimeout(resetTimer)
+      resetTimer = window.setTimeout(() => {
+        resetTimer = null
+        btn.classList.remove('copied')
+        setCopyButtonContent(btn, 'idle')
+      }, 2000)
+    } catch (err) {
+      console.error('Failed to copy code text:', err)
+    }
+  })
+}
+
 export function enhanceContentBlocks(
   container: HTMLElement,
   onOpenImageModal: (src: string, alt: string) => void,
-  getSectionUrl?: (slug: string) => string
+  getSectionUrl?: (slug: string) => string,
+  options?: EnhanceOptions
 ) {
   if (!container) return
 
-  // 1. Enhance Pre / Code Blocks
+  // 1. Enhance Pre / Code Blocks (不再自绘 macOS 假红绿灯圆点)
   const preElements = container.querySelectorAll('pre')
   preElements.forEach((pre) => {
-    if (pre.parentElement?.classList.contains('mdr-code-wrapper')) {
+    if (
+      pre.parentElement?.classList.contains('mdr-code-wrapper') ||
+      pre.closest('.mdr-mermaid-block')
+    ) {
       return
     }
 
@@ -64,31 +95,20 @@ export function enhanceContentBlocks(
       const codeEl = pre.querySelector('code')
       let lang = ''
       if (codeEl) {
-        const match = codeEl.className.match(/language-([a-zA-Z0-9_-]+)/)
+        const match = codeEl.className.match(/language-([^\s]+)/)
         if (match) {
           lang = match[1].toUpperCase()
         }
       }
 
-      // Create wrapper
       const wrapper = document.createElement('div')
       wrapper.className = 'mdr-code-wrapper'
 
-      // Create header bar
       const header = document.createElement('div')
       header.className = 'mdr-code-header'
 
       const left = document.createElement('div')
       left.className = 'mdr-code-header-left'
-
-      const dots = document.createElement('div')
-      dots.className = 'mdr-code-dots'
-      for (const color of ['red', 'yellow', 'green']) {
-        const dot = document.createElement('span')
-        dot.className = `dot dot-${color}`
-        dots.appendChild(dot)
-      }
-      left.appendChild(dots)
 
       const langSpan = document.createElement('span')
       langSpan.className = 'mdr-code-lang'
@@ -98,46 +118,73 @@ export function enhanceContentBlocks(
       header.appendChild(left)
 
       const copyBtn = document.createElement('button')
+      copyBtn.type = 'button'
       copyBtn.className = 'mdr-code-copy-btn'
       setCopyButtonContent(copyBtn, 'idle')
-
-      copyBtn.addEventListener('click', async (e) => {
-        e.stopPropagation()
-        const textToCopy = (codeEl || pre).textContent || ''
-        try {
-          await navigator.clipboard.writeText(textToCopy)
-          copyBtn.classList.add('copied')
-          setCopyButtonContent(copyBtn, 'copied')
-          setTimeout(() => {
-            copyBtn.classList.remove('copied')
-            setCopyButtonContent(copyBtn, 'idle')
-          }, 2000)
-        } catch (err) {
-          console.error('Failed to copy code text:', err)
-        }
-      })
+      attachCopyHandler(copyBtn, () => (codeEl || pre).textContent || '')
 
       header.appendChild(copyBtn)
 
-      // Insert wrapper around pre
       pre.parentNode?.insertBefore(wrapper, pre)
       wrapper.appendChild(header)
       wrapper.appendChild(pre)
     } catch (err) {
-      // 单个代码块增强失败不阻断其余图片/标题增强
       console.warn('[MarkCraft] Code block enhancement failed:', err)
     }
   })
 
-  // 2. Enhance Images
+  // 1b. Mermaid 独立块增强：复制按钮读取原始 data-mermaid-source（绝不复制渲染后的 SVG CSS）
+  const mermaidBlocks = container.querySelectorAll<HTMLElement>('.mdr-mermaid-block')
+  mermaidBlocks.forEach((block) => {
+    if (block.querySelector('.mdr-mermaid-header')) return
+    const mermaidEl = block.querySelector<HTMLElement>('.mermaid[data-mermaid-source]')
+    if (!mermaidEl) return
+    try {
+      const header = document.createElement('div')
+      header.className = 'mdr-mermaid-header mdr-code-header'
+      const langSpan = document.createElement('span')
+      langSpan.className = 'mdr-code-lang'
+      langSpan.textContent = 'MERMAID'
+      header.appendChild(langSpan)
+
+      const copyBtn = document.createElement('button')
+      copyBtn.type = 'button'
+      copyBtn.className = 'mdr-code-copy-btn'
+      setCopyButtonContent(copyBtn, 'idle')
+      attachCopyHandler(copyBtn, () => mermaidEl.getAttribute('data-mermaid-source') || '')
+      header.appendChild(copyBtn)
+
+      block.prepend(header)
+    } catch (err) {
+      console.warn('[MarkCraft] Mermaid block enhancement failed:', err)
+    }
+  })
+
+  // 2. Enhance Images（补齐基于当前文档 baseHref 的相对路径解析 + 幂等防重复绑定）
+  const baseHref = options?.baseHref || ''
   const imgElements = container.querySelectorAll('img')
   imgElements.forEach((img) => {
-    if (img.closest('.mdr-image-wrapper') || img.classList.contains('no-enhance')) {
+    const rawSrc = img.getAttribute('src') || ''
+    if (!rawSrc || img.classList.contains('no-enhance')) {
       return
     }
-
+    if (
+      baseHref &&
+      !rawSrc.startsWith('data:') &&
+      !rawSrc.startsWith('blob:') &&
+      !/^[a-zA-Z][a-zA-Z\d+\-.]*:/.test(rawSrc)
+    ) {
+      try {
+        img.src = new URL(rawSrc, baseHref).href
+      } catch {
+        // Invalid relative URL: leave unchanged
+      }
+    }
+    if (img.dataset.mdrLightbox === '1') return
+    img.dataset.mdrLightbox = '1'
     try {
       img.addEventListener('click', () => {
+        if (!img.getAttribute('src')) return
         onOpenImageModal(img.src, img.alt || '')
       })
     } catch (err) {
@@ -145,11 +192,41 @@ export function enhanceContentBlocks(
     }
   })
 
+  // 2b. Enhance Links（拦截页内 `#anchor` 点击以免覆盖 `#mdr-doc=` 路由，并基于 baseHref 解析相对链接）
+  const anchors = container.querySelectorAll<HTMLAnchorElement>('a[href]')
+  anchors.forEach((a) => {
+    if (a.classList.contains('mdr-heading-anchor') || a.classList.contains('mdr-toc-item')) return
+    if (a.dataset.mdrLinkBound === '1') return
+    a.dataset.mdrLinkBound = '1'
+    const rawHref = a.getAttribute('href') || ''
+    if (rawHref.startsWith('#')) {
+      if (options?.onAnchorClick) {
+        a.addEventListener('click', (e) => {
+          e.preventDefault()
+          options.onAnchorClick?.(rawHref)
+        })
+      }
+      return
+    }
+    if (baseHref && !/^[a-zA-Z][a-zA-Z\d+\-.]*:/.test(rawHref)) {
+      try {
+        const resolved = new URL(rawHref, baseHref)
+        a.href = resolved.href
+        if (options?.onDocLinkClick && /\.(md|markdown|mdx|mkd|mdc)$/i.test(resolved.pathname)) {
+          a.addEventListener('click', (e) => {
+            if (e.metaKey || e.ctrlKey || e.shiftKey || e.altKey || e.button !== 0) return
+            e.preventDefault()
+            const targetDoc = resolved.href.split('#')[0]
+            options.onDocLinkClick?.(targetDoc, resolved.hash || undefined)
+          })
+        }
+      } catch {
+        // Ignore unresolvable relative href
+      }
+    }
+  })
+
   // 3. Heading anchor links (GitHub 式悬停锚点，点击复制标题链接)
-  //    注意：锚点元素保持空文本，'#' 由 CSS ::before 渲染，
-  //    避免污染 heading.textContent（大纲/TOC/搜索的标题来源）
-  //    R8: 链接经 doc-url 的 buildSectionUrl 构造（调用方传入当前文档），
-  //    避免 hash-route 页面复制出指向错误文档的旧式 location.split('#') 链接
   const headings = container.querySelectorAll('h1, h2, h3, h4, h5, h6')
   headings.forEach((heading) => {
     if (heading.querySelector('.mdr-heading-anchor')) return
@@ -157,6 +234,7 @@ export function enhanceContentBlocks(
       const anchor = document.createElement('a')
       anchor.className = 'mdr-heading-anchor'
       anchor.title = t('ui_copy_heading_link', '复制标题链接')
+      let copyTimer: number | null = null
       anchor.addEventListener('click', async (e) => {
         e.preventDefault()
         e.stopPropagation()
@@ -167,7 +245,9 @@ export function enhanceContentBlocks(
         try {
           await navigator.clipboard.writeText(link)
           anchor.classList.add('mdr-anchor-copied')
-          setTimeout(() => {
+          if (copyTimer !== null) window.clearTimeout(copyTimer)
+          copyTimer = window.setTimeout(() => {
+            copyTimer = null
             anchor.classList.remove('mdr-anchor-copied')
           }, 1200)
         } catch {
@@ -182,22 +262,33 @@ export function enhanceContentBlocks(
 }
 
 /**
- * [TOC] 占位容器填充：按大纲层级渲染目录（缩进式扁平结构）。
- * 在大纲重建后调用；容器不存在（文档未使用 [TOC]）时为空操作。
+ * [TOC] 占位容器填充：支持文档中多个 `[TOC]` 块；点击走平滑锚点跳转以保留 `#mdr-doc=` 路由。
  */
-export function renderTocContainer(list: OutlineItem[]) {
-  const root = document.getElementById('mdr-toc')
-  if (!root) return
-  root.querySelectorAll('.mdr-toc-item').forEach((n) => n.remove())
-
-  const frag = document.createDocumentFragment()
-  for (const item of list) {
-    const a = document.createElement('a')
-    a.className = 'mdr-toc-item'
-    a.href = item.href
-    a.textContent = item.content
-    a.style.paddingLeft = `${14 + (item.level - 1) * 14}px`
-    frag.appendChild(a)
-  }
-  root.appendChild(frag)
+export function renderTocContainer(
+  list: OutlineItem[],
+  container?: HTMLElement | null,
+  onAnchorClick?: (hash: string) => void
+) {
+  const scope: ParentNode = container || document
+  const roots = scope.querySelectorAll('.mdr-toc')
+  if (roots.length === 0) return
+  roots.forEach((root) => {
+    root.querySelectorAll('.mdr-toc-item').forEach((n) => n.remove())
+    const frag = document.createDocumentFragment()
+    for (const item of list) {
+      const a = document.createElement('a')
+      a.className = 'mdr-toc-item'
+      a.href = item.href
+      a.textContent = item.content
+      a.style.paddingLeft = `${14 + (item.level - 1) * 14}px`
+      if (onAnchorClick) {
+        a.addEventListener('click', (e) => {
+          e.preventDefault()
+          onAnchorClick(item.href)
+        })
+      }
+      frag.appendChild(a)
+    }
+    root.appendChild(frag)
+  })
 }

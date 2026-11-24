@@ -59,7 +59,7 @@ function toAbsoluteDocHref(candidate: string, base: string): string | null {
 // "…/notes.md)" / "…/notes.md）" / "…/notes.md。" / "…/notes.md." /
 // "…/notes.md>" / '"…/notes.md"' / "…/notes.md!" — while a valid document URL
 // never ends with these characters. Pure: safe to unit-test in Node.
-const TRAILING_JUNK_RE = /[)）>"'"'’.。!！?？,，;；:：\]】]+$/u
+const TRAILING_JUNK_RE = /[)）>"'”’」』》.。!！?？,，;；:：\]】]+$/u
 export function stripTrailingJunk(candidate: string): string {
   if (!candidate) return candidate
   return candidate.replace(TRAILING_JUNK_RE, '')
@@ -81,6 +81,27 @@ export function isMarkdownDocHref(href: string): boolean {
 }
 
 /**
+ * 同源/同协议边界校验（P0 安全防线）：
+ * - `file://` 页面只允许指向 `file://` 目标；
+ * - `http(s)://` 页面只允许同 origin 目标，严禁 `https://attacker.com/bait.md?mdr-doc=file:///...`
+ *   跨协议读取受害者本地文件或跨源伪造内容。
+ */
+function isAllowedPointerTarget(targetHref: string, hostUrl: URL): boolean {
+  try {
+    const target = new URL(targetHref)
+    if (hostUrl.protocol === 'file:') {
+      return target.protocol === 'file:'
+    }
+    if (hostUrl.protocol === 'http:' || hostUrl.protocol === 'https:') {
+      return target.origin === hostUrl.origin
+    }
+    return false
+  } catch {
+    return false
+  }
+}
+
+/**
  * Extract a document pointer + optional heading anchor from a URL.
  * Query form (`?mdr-doc=<url>#<anchor>`) wins over hash form
  * (`#mdr-doc=<url>&a=<anchor>`); anything else is anchor-only.
@@ -90,18 +111,21 @@ export function parseDocUrl(url: string): ParsedDocUrl {
     const parsed = new URL(url, window.location.href)
     const queryDoc = parsed.searchParams.get(DOC_QUERY_PARAM)
     if (queryDoc) {
-      const resolved = toAbsoluteDocHref(stripTrailingJunk(safeDecode(queryDoc)), url)
+      // searchParams.get() 已完成一次 URL 解码，不再二次 safeDecode 以防 `%23`/`%25` 文件名损坏
+      const resolved = toAbsoluteDocHref(stripTrailingJunk(queryDoc), parsed.href)
       const anchor = parsed.hash && !parsed.hash.startsWith(DOC_HASH_PREFIX) ? parsed.hash : null
-      return { docHref: resolved && isMarkdownDocHref(resolved) ? resolved : null, anchor }
+      const valid = resolved && isMarkdownDocHref(resolved) && isAllowedPointerTarget(resolved, parsed)
+      return { docHref: valid ? resolved : null, anchor }
     }
     if (parsed.hash.startsWith(DOC_HASH_PREFIX)) {
       const rest = parsed.hash.slice(DOC_HASH_PREFIX.length)
       const ampIndex = rest.indexOf('&a=')
       const docPart = ampIndex === -1 ? rest : rest.slice(0, ampIndex)
       const anchorPart = ampIndex === -1 ? '' : rest.slice(ampIndex + 3)
-      const resolved = toAbsoluteDocHref(stripTrailingJunk(safeDecode(docPart)), url)
-      const anchor = anchorPart ? `#${safeDecode(anchorPart).replace(/^#+/, '')}` : null
-      return { docHref: resolved && isMarkdownDocHref(resolved) ? resolved : null, anchor }
+      const resolved = toAbsoluteDocHref(stripTrailingJunk(safeDecode(docPart)), parsed.href)
+      const anchor = anchorPart ? `#${anchorPart.replace(/^#+/, '')}` : null
+      const valid = resolved && isMarkdownDocHref(resolved) && isAllowedPointerTarget(resolved, parsed)
+      return { docHref: valid ? resolved : null, anchor }
     }
     return { docHref: null, anchor: parsed.hash || null }
   } catch {
@@ -121,10 +145,14 @@ export function stripDocPointer(url: string): string {
   }
 }
 
-/** Same-document comparison ignoring fragments (scroll keys use the same rule). */
+/** Same-document comparison resolving embedded `#mdr-doc=` / `?mdr-doc=` pointers and ignoring fragments. */
 export function isSameDocument(a: string, b: string): boolean {
   try {
-    return stripDocPointer(a).split('#')[0] === stripDocPointer(b).split('#')[0]
+    const resolveEffective = (raw: string) => {
+      const p = parseDocUrl(raw)
+      return (p.docHref || stripDocPointer(raw)).split('#')[0]
+    }
+    return resolveEffective(a) === resolveEffective(b)
   } catch {
     return a === b
   }

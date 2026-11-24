@@ -12,6 +12,19 @@ interface HeadingSnapshot {
  * 全文标题一次分配，与 WASM 路径输出一致。
  */
 
+/**
+ * 读取标题的干净文本：跳过 KaTeX 渲染出的 `.katex-mathml` 与辅助锚点，
+ * 避免含公式的标题在大纲/TOC/slug 中出现三份重复文本（mathml + annotation + html）。
+ */
+function extractHeadingText(heading: HTMLElement): string {
+  if (!heading.querySelector('.katex-mathml, .mdr-heading-anchor')) {
+    return (heading.textContent || '').trim()
+  }
+  const clone = heading.cloneNode(true) as HTMLElement
+  clone.querySelectorAll('.katex-mathml, .mdr-heading-anchor').forEach((n) => n.remove())
+  return (clone.textContent || '').trim()
+}
+
 function buildOutlineFallback(
   headings: HTMLElement[],
   maxLevel: number
@@ -19,10 +32,11 @@ function buildOutlineFallback(
   const flatResult: OutlineItem[] = []
   const treeResult: OutlineItem[] = []
   const stack: OutlineItem[] = []
-  const slugs = assignHeadingSlugs(headings.map((h) => (h.textContent || '').trim()))
+  const texts = headings.map(extractHeadingText)
+  const slugs = assignHeadingSlugs(texts)
 
   headings.forEach((heading, idx) => {
-    const text = (heading.textContent || '').trim()
+    const text = texts[idx]
     const slug = slugs[idx]
 
     const level = Number.parseInt(heading.tagName.slice(1), 10)
@@ -72,7 +86,7 @@ export async function extractOutline(
   if (analyzer) {
     try {
       const snapshots: HeadingSnapshot[] = headings.map((heading) => ({
-        text: (heading.textContent || '').trim(),
+        text: extractHeadingText(heading),
         level: Number.parseInt(heading.tagName.slice(1), 10)
       }))
       const raw = analyzer.build_outline(snapshots, maxLevel) as

@@ -68,7 +68,7 @@
 - [ ] Task-list checkbox must keep working (sanitizer never strips `<input>`)
 - [x] Checked box stays checked
 
-[Relative link](./viewer-test.md) and [same-page anchor](#v1-inline-script-EXPECTED-whole-element-dropped-no-alert) must keep working.
+[Relative link](./viewer-test.md) and [same-page anchor](#v1-inline-script--expected-whole-element-dropped-no-alert) must keep working.
 
 ![raster data image](data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==)
 

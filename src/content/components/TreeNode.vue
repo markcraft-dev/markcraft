@@ -43,18 +43,20 @@
         v-if="item.active"
         class="w-1.5 h-1.5 rounded-full bg-[--primary-color] flex-shrink-0 ml-4px"
       ></span>
-      <span
+      <button
         v-else-if="!item.isFolder"
-        class="node-action opacity-0 group-hover:opacity-100 p-2px rounded hover:bg-[--bg-subtle] text-[--text-muted] hover:text-[--text-primary] transition-opacity flex-shrink-0 ml-4px"
+        type="button"
+        class="node-action opacity-0 group-hover:opacity-100 group-focus-within:opacity-100 focus:opacity-100 p-2px rounded border-0 bg-transparent hover:bg-[--bg-subtle] text-[--text-muted] hover:text-[--text-primary] transition-opacity flex-shrink-0 ml-4px cursor-pointer flex items-center justify-center"
         title="在新标签页中打开"
+        aria-label="在新标签页中打开"
         @click.stop="handleOpenExternal"
       >
-        <SvgIcon name="external-link" class="w-3.5 h-3.5"  />
-      </span>
+        <SvgIcon name="external-link" class="w-3.5 h-3.5" />
+      </button>
     </div>
 
     <!-- Recursive children -->
-    <div v-if="item.isFolder && item.expanded && item.children" class="tree-node-children">
+    <div v-if="item.isFolder && item.expanded && item.children" class="tree-node-children" role="group">
       <TreeNode
         v-for="child in item.children"
         :key="child.id || child.href"
@@ -91,18 +93,16 @@ const emit = defineEmits<{
 
 const isMarkdownFile = computed(() => {
   const name = props.item.content.toLowerCase()
-  // 与 folder.ts 的 MD_EXTENSIONS 清单保持一致（含 .mdx/.mdc/.markdown/.txt）
-  return ['.md', '.mkd', '.markdown', '.txt', '.mdx', '.mdc'].some((ext) => name.endsWith(ext))
+  return ['.md', '.mkd', '.markdown', '.mdx', '.mdc'].some((ext) => name.endsWith(ext))
 })
 
 const iconColorClass = computed(() => {
-  if (props.item.isFolder) return 'text-amber-500/90 dark:text-amber-400/90'
-  if (isMarkdownFile.value) return 'text-blue-500/90 dark:text-blue-400/90'
-  return 'text-slate-400'
+  if (props.item.isFolder) return 'text-amber-500'
+  if (isMarkdownFile.value) return 'text-[--primary-color]'
+  return 'text-[--text-muted]'
 })
 
 function handleToggle() {
-  props.item.expanded = !props.item.expanded
   emit('toggle', props.item)
 }
 
