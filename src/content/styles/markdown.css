@@ -67,7 +67,7 @@
   --status-warn-text: #fbbf24;
   --status-ok-text: #34d399;
   --code-inline-bg: #1c263a;
-  --code-inline-color: #93c5fd;
+  --code-inline-color: #e2e8f0;
   --code-block-bg: #0f1523;
   --code-block-border: rgba(255, 255, 255, 0.09);
   --shadow-sm: 0 1px 2px 0 rgba(0, 0, 0, 0.5);
@@ -133,7 +133,7 @@
   --status-warn-text: #ebcb8b;
   --status-ok-text: #a3be8c;
   --code-inline-bg: #3b4252;
-  --code-inline-color: #8fbcbb;
+  --code-inline-color: #e5e9f0;
   --code-block-bg: #242933;
   --code-block-border: rgba(216, 222, 233, 0.14);
   --shadow-sm: 0 1px 2px 0 rgba(0, 0, 0, 0.4);
@@ -314,12 +314,54 @@ body.mdr > table {
   color: var(--primary-color);
   text-decoration: none;
   border-bottom: 1px dashed var(--primary-hover);
-  transition: color 0.15s ease, border-color 0.15s ease;
+  transition: color 0.15s ease, border-color 0.15s ease, background-color 0.15s ease;
 }
 
 .mdr-content a:hover {
   color: var(--primary-hover);
   border-bottom-style: solid;
+}
+
+/* 行内代码链接（显式 `[`path`](file://...)` 与自动识别的 `` `https://...` `` / `` `/Users/...` ``）：
+   由圆角代码胶囊直接承担主色边框与悬停反馈，取消外层双底线避免视觉杂乱；
+   胶囊内文字使用 --primary-hover 以确保在浅/深/护眼三套主题的引用块与浅主色底上均满足 WCAG AA 对比度 */
+.mdr-content a.mdr-link--from-code,
+.mdr-content a.mdr-link--from-code:hover,
+.mdr-content a:has(> code:only-child),
+.mdr-content a:has(> code:only-child):hover {
+  border-bottom: none;
+}
+
+.mdr-content a code:not(pre code) {
+  color: var(--primary-hover);
+  background-color: var(--primary-light);
+  border-color: color-mix(in srgb, var(--primary-color) 28%, transparent);
+  overflow-wrap: anywhere;
+  transition: color 0.15s ease, background-color 0.15s ease, border-color 0.15s ease;
+}
+
+.mdr-content a:hover code:not(pre code) {
+  color: var(--primary-hover);
+  background-color: color-mix(in srgb, var(--primary-color) 16%, transparent);
+  border-color: var(--primary-color);
+}
+
+/* 正文裸本地路径（如 `/Users/zfj/work/foo.rs`）：等宽胶囊风格与普通文本清晰区分 */
+.mdr-content a.mdr-link--bare-path {
+  color: var(--primary-hover);
+  font-family: var(--font-mono);
+  font-size: 0.88em;
+  padding: 1px 5px;
+  border-radius: 5px;
+  background-color: var(--primary-light);
+  border: 1px solid color-mix(in srgb, var(--primary-color) 26%, transparent);
+  overflow-wrap: anywhere;
+}
+
+.mdr-content a.mdr-link--bare-path:hover {
+  color: var(--primary-hover);
+  background-color: color-mix(in srgb, var(--primary-color) 16%, transparent);
+  border-color: var(--primary-color);
 }
 
 .mdr-content strong {
@@ -879,6 +921,7 @@ kbd.mdr-kbd {
     --border-subtle: rgba(0, 0, 0, 0.08) !important;
     --primary-color: #1d4ed8 !important;
     --primary-hover: #1e40af !important;
+    --primary-light: rgba(29, 78, 216, 0.08) !important;
     --code-inline-bg: #f3f4f6 !important;
     --code-inline-color: #111827 !important;
     --code-block-bg: #f8fafc !important;

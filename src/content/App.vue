@@ -170,7 +170,9 @@
     <transition name="toast-fade">
       <div
         v-if="toastMessage"
-        class="print:hidden fixed bottom-24px left-1/2 -translate-x-1/2 z-80 px-16px py-9px rounded-xl bg-[#18181b] text-white text-12px font-medium shadow-2xl border border-white/15 flex items-center gap-6px pointer-events-none"
+        role="status"
+        aria-live="polite"
+        class="mdr-toast print:hidden fixed bottom-24px left-1/2 -translate-x-1/2 z-80 px-16px py-9px rounded-xl bg-[#18181b] text-white text-12px font-medium shadow-2xl border border-white/15 flex items-center gap-6px pointer-events-none"
       >
         <span>{{ toastMessage }}</span>
       </div>
@@ -371,6 +373,9 @@ async function updateMarkdown(rawText: string) {
         onAnchorClick: scrollToAnchor,
         onDocLinkClick: (href, anchor) => {
           void switchToDocument(href, undefined, { anchor })
+        },
+        onLocalPathCopied: (localPath, copied) => {
+          showToast(copied ? `已复制本地路径：${localPath}` : `本地路径：${localPath}`)
         }
       }
     )

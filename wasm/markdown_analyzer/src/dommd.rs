@@ -493,8 +493,19 @@ fn normal_child<'a>(
         ));
     }
 
-    // 链接与图片：地址括号转义，链接文本内的 `]` 转义
+    // 链接与图片：地址括号转义，链接文本内的 `]` 转义；
+    // 自动补全的行内代码链接与正文裸路径包裹层需原样透传子节点，保证所见即所得往返无损
     if tag == "a" {
+        if child.attr("data-mdr-inline-code-link").is_some()
+            || child.attr("data-mdr-auto-path").is_some()
+        {
+            return Child::Frame(Frame::new(
+                child,
+                inside_table,
+                inside_link,
+                Kind::PassThrough,
+            ));
+        }
         let href = escape_link_url(child.attr("href").unwrap_or(""));
         return Child::Frame(Frame::new(child, inside_table, true, Kind::Link { href }));
     }
@@ -1453,5 +1464,44 @@ mod tests {
         assert!(super::check_snapshot_depth(&ok_node).is_ok());
         let too_deep = element("span", vec![ok_node]);
         assert!(super::check_snapshot_depth(&too_deep).is_err());
+    }
+
+    #[test]
+    fn unwraps_auto_links_while_preserving_explicit_file_links() {
+        let explicit_file_link = element(
+            "a",
+            vec![element("code", vec![text("reference/rust-cuda")])],
+        )
+        .with_attr("href", "file:///Users/zfj/work/reference/rust-cuda");
+        let auto_code_url = element(
+            "a",
+            vec![element(
+                "code",
+                vec![text("https://github.com/Rust-GPU/rust-cuda")],
+            )],
+        )
+        .with_attr("href", "https://github.com/Rust-GPU/rust-cuda")
+        .with_attr("data-mdr-inline-code-link", "1");
+        let auto_bare_path = element("a", vec![text("/Users/zfj/work/foo.rs")])
+            .with_attr("href", "file:///Users/zfj/work/foo.rs")
+            .with_attr("data-mdr-auto-path", "1");
+
+        let root = element(
+            "article",
+            vec![element(
+                "p",
+                vec![
+                    explicit_file_link,
+                    text(" · "),
+                    auto_code_url,
+                    text(" · "),
+                    auto_bare_path,
+                ],
+            )],
+        );
+        assert_eq!(
+            dom_to_markdown(&root),
+            "[`reference/rust-cuda`](file:///Users/zfj/work/reference/rust-cuda) · `https://github.com/Rust-GPU/rust-cuda` · /Users/zfj/work/foo.rs\n"
+        );
     }
 }

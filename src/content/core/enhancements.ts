@@ -1,6 +1,7 @@
 // MarkCraft DOM Enhancements: Code Block Copy & Image Actions
 import type { OutlineItem } from '@/shared/types'
 import { t } from '@/shared/i18n'
+import { decodeFileUrlPath } from './link_render'
 
 const SVG_NS = 'http://www.w3.org/2000/svg'
 
@@ -50,6 +51,42 @@ export interface EnhanceOptions {
   baseHref?: string
   onAnchorClick?: (hash: string) => void
   onDocLinkClick?: (href: string, anchor?: string) => void
+  onLocalPathCopied?: (localPath: string, copied: boolean) => void
+}
+
+/**
+ * 可靠复制文本到剪贴板：优先使用 Clipboard API（带超时保护避免受限或无焦点环境下挂起），
+ * 不可用（如非 HTTPS 局域网 http:// 页面）时回退至临时 textarea + execCommand('copy')。
+ */
+async function copyTextReliable(text: string): Promise<boolean> {
+  if (typeof navigator !== 'undefined' && navigator.clipboard?.writeText) {
+    try {
+      await Promise.race([
+        navigator.clipboard.writeText(text),
+        new Promise<never>((_, reject) => window.setTimeout(() => reject(new Error('clipboard timeout')), 250))
+      ])
+      return true
+    } catch {
+      // 回退至 execCommand
+    }
+  }
+  try {
+    const ta = document.createElement('textarea')
+    ta.value = text
+    ta.setAttribute('readonly', '')
+    ta.style.position = 'fixed'
+    ta.style.top = '-9999px'
+    ta.style.opacity = '0'
+    ta.style.pointerEvents = 'none'
+    document.body.appendChild(ta)
+    ta.focus({ preventScroll: true })
+    ta.select()
+    const ok = document.execCommand('copy')
+    ta.remove()
+    return ok
+  } catch {
+    return false
+  }
 }
 
 function attachCopyHandler(btn: HTMLButtonElement, getText: () => string) {
@@ -192,7 +229,8 @@ export function enhanceContentBlocks(
     }
   })
 
-  // 2b. Enhance Links（拦截页内 `#anchor` 点击以免覆盖 `#mdr-doc=` 路由，并基于 baseHref 解析相对链接）
+  // 2b. Enhance Links（拦截页内 `#anchor`、本地 `file://` 与相对文档链接，保证路由与安全体验一致）
+  const isLocalPage = typeof window !== 'undefined' && window.location.protocol === 'file:'
   const anchors = container.querySelectorAll<HTMLAnchorElement>('a[href]')
   anchors.forEach((a) => {
     if (a.classList.contains('mdr-heading-anchor') || a.classList.contains('mdr-toc-item')) return
@@ -208,6 +246,51 @@ export function enhanceContentBlocks(
       }
       return
     }
+
+    // 显式 file:// 本地路径链接：
+    // - 本地 file:// 页内指向 Markdown 文档 → 原地平滑切换
+    // - 本地 file:// 页内指向目录或源码文件 → 新标签打开（不离开当前文档）
+    // - 远程 http(s):// 页因浏览器安全沙箱禁止直接导航 file:// → 点击自动复制解码后的本地路径并提示
+    if (/^file:/i.test(rawHref)) {
+      const localPath = a.getAttribute('data-mdr-local-path') || decodeFileUrlPath(rawHref)
+      if (!a.getAttribute('title') && localPath) a.title = localPath
+      if (isLocalPage) {
+        try {
+          const parsed = new URL(rawHref)
+          if (options?.onDocLinkClick && /\.(md|markdown|mdx|mkd|mdc)$/i.test(parsed.pathname)) {
+            a.addEventListener('click', (e) => {
+              if (container.isContentEditable) return
+              if (e.metaKey || e.ctrlKey || e.shiftKey || e.altKey || e.button !== 0) return
+              e.preventDefault()
+              const targetDoc = parsed.href.split('#')[0]
+              options.onDocLinkClick?.(targetDoc, parsed.hash || undefined)
+            })
+          } else {
+            a.target = '_blank'
+            a.rel = 'noopener'
+          }
+        } catch {
+          a.target = '_blank'
+          a.rel = 'noopener'
+        }
+      } else {
+        a.addEventListener('click', async (e) => {
+          if (container.isContentEditable) return
+          e.preventDefault()
+          const copied = await copyTextReliable(localPath)
+          options?.onLocalPathCopied?.(localPath, copied)
+        })
+      }
+      return
+    }
+
+    // 外链 http(s):// 默认在新标签安全打开
+    if (/^https?:\/\//i.test(rawHref)) {
+      if (!a.target) a.target = '_blank'
+      if (!a.rel) a.rel = 'noopener noreferrer'
+      return
+    }
+
     if (baseHref && !/^[a-zA-Z][a-zA-Z\d+\-.]*:/.test(rawHref)) {
       try {
         const resolved = new URL(rawHref, baseHref)

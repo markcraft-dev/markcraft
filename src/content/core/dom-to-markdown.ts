@@ -291,8 +291,12 @@ function nodeToMarkdown(node: Node, depth: number, insideTable: boolean, insideL
     return `++${getChildrenMarkdown(el, depth + 1, insideTable, insideLink)}++`
   }
 
-  // Handle Links：地址括号转义，链接文本内的 `]` 转义
+  // Handle Links：地址括号转义，链接文本内的 `]` 转义；
+  // 渲染期由行内代码/裸路径自动包裹的合成链接在保存时解包，保证无损还原原 Markdown 源码
   if (tag === 'a') {
+    if (el.hasAttribute('data-mdr-inline-code-link') || el.hasAttribute('data-mdr-auto-path')) {
+      return getChildrenMarkdown(el, depth + 1, insideTable, insideLink)
+    }
     const href = escapeLinkUrl(el.getAttribute('href') || '')
     const text = getChildrenMarkdown(el, depth + 1, insideTable, true)
     return `[${text}](${href})`

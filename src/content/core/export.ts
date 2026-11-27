@@ -400,6 +400,9 @@ export function buildStandaloneHtmlDocument(
       box-sizing: border-box;
     }
     a { color: ${palette.primary}; }
+    a.mdr-link--from-code, a:has(> code:only-child) { text-decoration: none; }
+    a code { color: ${palette.primary}; border: 1px solid ${palette.border}; }
+    a.mdr-link--bare-path { font-family: var(--font-mono); font-size: 0.9em; background: ${palette.codeBg}; padding: 1px 5px; border-radius: 4px; text-decoration: none; }
     h1, h2, h3, h4, h5, h6 { color: ${palette.text}; font-weight: 600; line-height: 1.35; }
     h1 { font-size: 2em; border-bottom: 1px solid ${palette.border}; padding-bottom: 0.4em; }
     h2 { font-size: 1.5em; border-bottom: 1px solid ${palette.border}; padding-bottom: 0.3em; }
